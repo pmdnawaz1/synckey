@@ -874,6 +874,6 @@ MIT
 
 ## Documentation
 
-The documentation source is in [docs/](docs/). To add a page, copy an existing Markdown page, update its title and description, and add its path without `.md` to the navigation in [docs.json](docs.json).
+Read the [synckey documentation](https://pmdnawaz1.github.io/synckey/).
 
-To preview the docs, run `npx --yes mint dev` from the repository root.
+To add a page, copy an existing Markdown file in [docs/](docs/). Update its title and description, choose a sidebar section, and set its `nav_order` to place it in the menu. GitHub Pages builds the site from `docs/`.

@@ -1,6 +1,8 @@
 ---
 title: Troubleshooting
 description: Check the gateway, credentials, and provider limits.
+section: Reference
+nav_order: 50
 ---
 
 | What happened | What to check |
