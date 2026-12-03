@@ -9,11 +9,18 @@
     "groups": [
       {
         "group": "Get started",
-        "pages": ["index", "quickstart", "configuration"]
+        "pages": [
+          "docs/index",
+          "docs/quickstart",
+          "docs/configuration"
+        ]
       },
       {
         "group": "Reference",
-        "pages": ["api-reference", "troubleshooting"]
+        "pages": [
+          "docs/api-reference",
+          "docs/troubleshooting"
+        ]
       }
     ]
   }

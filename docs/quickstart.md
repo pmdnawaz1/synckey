@@ -1,10 +1,7 @@
 ---
 title: Quickstart
 description: Install synckey, add a provider, and send a chat request.
-nav_order: 20
 ---
-
-By Mahammed Sarfaraz Nawaz Pagala
 
 You need Python 3.10 or newer and an API key from at least one AI provider.
 

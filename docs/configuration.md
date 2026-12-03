@@ -1,10 +1,7 @@
 ---
 title: Configuration
 description: Manage provider keys, choose a default model, and control fallback.
-nav_order: 30
 ---
-
-By Mahammed Sarfaraz Nawaz Pagala
 
 Run `synckey keys add groq` to add a Groq key interactively, or replace `groq` with another provider ID. Run `synckey providers` to list providers and `synckey models --refresh` to check the models your keys can call.
 

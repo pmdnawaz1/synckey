@@ -1,7 +1,0 @@
-title: synckey
-author: Mahammed Sarfaraz Nawaz Pagala
-defaults:
-  - scope:
-      path: ""
-    values:
-      layout: documentation

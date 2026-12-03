@@ -874,8 +874,6 @@ MIT
 
 ## Documentation
 
-Read the [synckey documentation](https://pmdnawaz1.github.io/synckey/). The source pages are in [docs/](docs/).
+The documentation source is in [docs/](docs/). To add a page, copy an existing Markdown page, update its title and description, and add its path without `.md` to the navigation in [docs.json](docs.json).
 
-To add a page, copy an existing Markdown page, update the title and description at the top, and write your content below the author credit. Give the page a `nav_order` to place it in the GitHub Pages menu. Add its filename without `.md` to the matching group in `docs/docs.json` for Mintlify.
-
-To preview with Mintlify, run `cd docs` followed by `npx --yes mint dev`. GitHub Pages publishes the Markdown from the `docs/mintlify` branch.
+To preview the docs, run `npx --yes mint dev` from the repository root.

@@ -1,10 +1,7 @@
 ---
 title: API reference
 description: Find gateway endpoints and see how deferred requests work.
-nav_order: 40
 ---
-
-By Mahammed Sarfaraz Nawaz Pagala
 
 The gateway runs at `http://localhost:8787` by default. Send your unified key as `Authorization: Bearer YOUR_SYNCKEY_KEY` for every endpoint except `/healthz`.
 

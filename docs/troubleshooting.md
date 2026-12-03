@@ -1,10 +1,7 @@
 ---
 title: Troubleshooting
 description: Check the gateway, credentials, and provider limits.
-nav_order: 50
 ---
-
-By Mahammed Sarfaraz Nawaz Pagala
 
 | What happened | What to check |
 | --- | --- |
