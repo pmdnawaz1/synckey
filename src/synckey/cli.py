@@ -802,6 +802,52 @@ def routing_priority(
     ctx.close()
 
 
+@routing_app.command("capability")
+def routing_capability(
+    capability: str = typer.Argument(None, help="Capability name (e.g. vision, speech, transcription, rerank)."),
+    models: list[str] = typer.Argument(None, help="Ordered model IDs in preference order (first = highest priority)."),
+    clear: bool = typer.Option(False, "--clear", help="Remove custom model priority for this capability."),
+):
+    """Show or set per-capability model priority order (used when model is omitted or 'auto')."""
+    from .providers import CAPABILITIES
+
+    ctx = load_ctx()
+    if capability is None:
+        merged = {k: list(v) for k, v in ctx.settings.capability_models.items()}
+        merged.update(ctx.prefs.capability_models())
+        if merged:
+            for cap_name, mlist in sorted(merged.items()):
+                console.print(f"[cyan]{cap_name}:[/] {' > '.join(mlist)}")
+        else:
+            console.print("[dim]No per-capability model priorities set.[/]")
+        console.print(f"[dim]Capabilities:[/] {', '.join(CAPABILITIES)}")
+        ctx.close()
+        return
+
+    cap = capability.strip().lower()
+    if cap not in CAPABILITIES:
+        err_con.print(f"[red]Unknown capability:[/] {cap}")
+        err_con.print(f"[dim]Valid capabilities:[/] {', '.join(CAPABILITIES)}")
+        ctx.close()
+        raise typer.Exit(1)
+
+    if clear:
+        removed = ctx.prefs.remove_capability_models(cap)
+        console.print(f"[green]Cleared[/] priority for {cap}." if removed else f"[dim]No DB override set for {cap}.[/]")
+    elif models:
+        mlist = [m.strip() for chunk in models for m in chunk.split() if m.strip()]
+        ctx.prefs.set_capability_models(cap, mlist)
+        console.print(f"[green]{cap} priority ->[/] {' > '.join(mlist)}")
+    else:
+        ctx.router.reload_prefs()
+        current = ctx.router.capability_model_priority(cap)
+        if current:
+            console.print(f"[cyan]{cap} priority:[/] {' > '.join(current)}")
+        else:
+            console.print(f"[dim]No priority set for {cap}.[/]")
+    ctx.close()
+
+
 @routing_app.command("preset")
 def routing_preset(
     name: str = typer.Argument(None, help="reliable | cheap | (empty to show current)"),
