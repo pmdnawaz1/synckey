@@ -98,3 +98,44 @@ async def test_refresh_index_survives_undecryptable_secret(ctx):
 
     discovered = await ctx.router.refresh_index(_boom)
     assert discovered == {"groq": []}
+
+
+async def test_refresh_index_extracts_openrouter_and_github_capabilities(ctx):
+    import httpx
+    import respx
+
+    ctx.db.add_key("openrouter", "k1", ctx.box.seal("or-secret"))
+    ctx.db.add_key("github", "k2", ctx.box.seal("gh-secret"))
+    with respx.mock:
+        respx.get("https://openrouter.ai/api/v1/models").mock(
+            return_value=httpx.Response(200, json={
+                "data": [{
+                    "id": "anthropic/claude-sonnet-4",
+                    "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
+                    "supported_parameters": ["tools", "reasoning"],
+                }]
+            })
+        )
+        respx.get("https://models.github.ai/inference/catalog/models").mock(
+            return_value=httpx.Response(200, json=[
+                {
+                    "id": "openai/o3-mini",
+                    "supported_input_modalities": ["text"],
+                    "capabilities": ["reasoning", "tool-calling"],
+                }
+            ] if False else {
+                "models": [{
+                    "id": "openai/o3-mini",
+                    "supported_input_modalities": ["text"],
+                    "capabilities": ["reasoning", "tool-calling"],
+                }]
+            })
+        )
+        await ctx.router.refresh_index(ctx.first_secret)
+
+    assert ctx.router.supports_capability("openrouter", "anthropic/claude-sonnet-4", "vision")
+    assert ctx.router.supports_capability("openrouter", "anthropic/claude-sonnet-4", "reasoning")
+    assert ctx.router.supports_capability("openrouter", "anthropic/claude-sonnet-4", "tool_calling")
+    assert ctx.router.supports_capability("github", "openai/o3-mini", "reasoning")
+    assert ctx.router.supports_capability("github", "openai/o3-mini", "tool_calling")
+    assert not ctx.router.supports_capability("github", "openai/o3-mini", "vision")
