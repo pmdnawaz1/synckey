@@ -26,15 +26,19 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import AsyncIterator, Iterator
 
+from urllib.parse import quote
+
 import httpx
 import orjson
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .audio import transcriptions
+from .adapters import bedrock_converse_payload, bedrock_to_openai_chat, sign_aws_v4
+from .audio import speech, transcriptions, translations
 from .context import Context
 from .db import sha256
 from .deferred import estimate_eta, new_request_id
+from .images import edit_images, generate_images, understand_image
 from .keypool import parse_retry_after, Candidate
 from .providers import Provider
 from .request_body import BodyTooLarge, InvalidBody, read_body
@@ -51,6 +55,7 @@ class Attempt:
     key_id: int
     secret: str
     candidate: Candidate
+    model: str | None = None
 
 
 def estimate_tokens(body: dict) -> int:
@@ -76,6 +81,52 @@ def plan_attempts(
     # ready (bucket has space) before throttled before cooling
     attempts.sort(key=lambda a: (a.candidate.cooling, not a.candidate.ready))
     return attempts if max_retries is None else attempts[: max_retries + 1]
+
+
+def plan_capability_attempts(
+    ctx: Context,
+    capability: str,
+    model: str | None,
+    provider_hint: str | None,
+    *,
+    require_path: bool = False,
+    default_path: str | None = None,
+) -> tuple[Resolution, list[Attempt]]:
+    """Resolve and plan attempts for a capability, supporting 'auto'/'default' model priority lists."""
+    if model is not None and model.strip().lower() not in ("", "auto", "default"):
+        res = ctx.router.resolve_capability(
+            model, capability, provider_hint, require_path=require_path, default_path=default_path
+        )
+        attempts = plan_attempts(ctx, res, None)
+        for a in attempts:
+            a.model = res.bare_model
+        return res, attempts
+
+    preferred = ctx.router.capability_model_priority(capability)
+    if not preferred:
+        raise ValueError(f"'model' is required for {capability} (or configure capability priority).")
+
+    first_res: Resolution | None = None
+    combined: list[Attempt] = []
+    for pref_model in preferred:
+        try:
+            res = ctx.router.resolve_capability(
+                pref_model, capability, provider_hint, require_path=require_path, default_path=default_path
+            )
+        except ValueError:
+            continue
+        if not res.providers:
+            continue
+        if first_res is None:
+            first_res = res
+        model_attempts = plan_attempts(ctx, res, None)
+        for a in model_attempts:
+            a.model = res.bare_model
+        combined.extend(model_attempts)
+
+    if first_res is None:
+        return Resolution(preferred[0], [], f"capability:{capability}"), []
+    return first_res, combined
 
 
 def cooling_retry_after(ctx: Context, attempts: list[Attempt]) -> int | None:
@@ -337,6 +388,34 @@ def create_app(ctx: Context | None = None) -> FastAPI:
     async def audio_transcriptions(request: Request):
         return await transcriptions(ctx, request)
 
+    @app.post("/v1/audio/translations")
+    async def audio_translations(request: Request):
+        return await translations(ctx, request)
+
+    @app.post("/v1/audio/speech")
+    async def audio_speech(request: Request):
+        return await speech(ctx, request)
+
+    @app.post("/v1/images/understand")
+    async def images_understand(request: Request):
+        return await understand_image(ctx, request)
+
+    @app.post("/v1/images/generations")
+    async def images_generations(request: Request):
+        return await generate_images(ctx, request)
+
+    @app.post("/v1/images/edits")
+    async def images_edits(request: Request):
+        return await edit_images(ctx, request)
+
+    @app.post("/v1/rerank")
+    async def rerank(request: Request):
+        return await forward_capability(ctx, request, "rerank")
+
+    @app.post("/v1/moderations")
+    async def moderations(request: Request):
+        return await forward_capability(ctx, request, "moderation")
+
     return app
 
 
@@ -368,8 +447,9 @@ async def forward(
     floor_header = request.headers.get("x-quality-floor")
     floor = TIER_BY_NAME.get(floor_header.lower()) if floor_header else None
 
+    req_cap = "embedding" if path == "/embeddings" else ("completion" if path == "/completions" else "chat")
     resolution = ctx.router.resolve_full(
-        str(model) if model else None, provider_hint, floor
+        str(model) if model else None, provider_hint, floor, capability=req_cap
     )
     if resolution is None:
         return err(
@@ -478,7 +558,12 @@ async def run_request(
     err_state = [last_err, last_status]
     count = 0
     for count, attempt in enumerate(available_attempts(ctx, attempts), start=1):
-        url = attempt.provider.base_url.rstrip("/") + path
+        try:
+            base_url = attempt.provider.resolve_base_url().rstrip("/")
+        except ValueError as exc:
+            last_err, last_status = str(exc), 400
+            continue
+        url = base_url + path
         headers = {
             "Content-Type": "application/json",
             **attempt.provider.auth_headers(attempt.secret),
@@ -497,8 +582,22 @@ async def run_request(
             continue
 
         attempt.provider.sanitize_messages(body)
+        is_bedrock = attempt.provider.adapter == "bedrock" and path == "/chat/completions"
         try:
-            resp = await client.post(url, json=body, headers=headers, params=params)
+            if is_bedrock:
+                url = f"{base_url}/model/{quote(body['model'], safe=':-.')}/converse"
+                converse_bytes = orjson.dumps(bedrock_converse_payload(body))
+                try:
+                    sig_headers = sign_aws_v4(
+                        "POST", url, attempt.secret,
+                        service="bedrock-runtime", body=converse_bytes, content_type="application/json",
+                    )
+                except ValueError as exc:
+                    last_err, last_status = str(exc), 400
+                    continue
+                resp = await client.post(url, content=converse_bytes, headers=sig_headers)
+            else:
+                resp = await client.post(url, json=body, headers=headers, params=params)
         except httpx.HTTPError as exc:
             ctx.pool.on_failure(attempt.key_id)
             last_err, last_status = str(exc)[:200], 502
@@ -508,7 +607,9 @@ async def run_request(
 
         if resp.status_code == 200:
             ctx.pool.on_success(attempt.key_id)
-            tokens = extract_usage(resp.content)
+            resp_content = bedrock_to_openai_chat(resp.content, body["model"]) if is_bedrock else resp.content
+            tokens = extract_usage(resp_content)
+            r_tokens = extract_reasoning_tokens(resp_content)
             writer.record(
                 provider=attempt.provider_id,
                 model=body["model"],
@@ -520,9 +621,10 @@ async def run_request(
                 status_code=200,
                 latency_ms=latency,
                 tier=resolution.tier,
+                reasoning_tokens=r_tokens,
             )
             _record_routing_chain(ctx, resolution, attempt, body["model"])
-            return Response(content=resp.content, media_type="application/json")
+            return Response(content=resp_content, media_type="application/json")
 
         retriable, last_err, last_status = classify_failure(
             ctx, writer, attempt, resp, resolution, body["model"], latency
@@ -648,6 +750,141 @@ def extract_usage(content: bytes) -> tuple[int, int, int]:
         return 0, 0, 0
 
 
+def extract_reasoning_tokens(content: bytes) -> int | None:
+    try:
+        u = orjson.loads(content).get("usage") or {}
+        details = u.get("completion_tokens_details")
+        if isinstance(details, dict):
+            rt = details.get("reasoning_tokens")
+            if type(rt) is int and rt >= 0:
+                return rt
+    except Exception:
+        pass
+    return None
+
+
+async def forward_capability(ctx: Context, request: Request, capability: str) -> Response:
+    if not authorized(ctx, request):
+        return unauthorized()
+    try:
+        raw_body = await read_body(request, ctx.settings.max_json_body_bytes)
+        body = orjson.loads(raw_body)
+    except BodyTooLarge as exc:
+        return err(str(exc), "request_too_large", 413)
+    except InvalidBody as exc:
+        return err(str(exc), "invalid_request_error", 400)
+    except orjson.JSONDecodeError:
+        return err("Body must be valid JSON.", "invalid_request_error", 400)
+    if not isinstance(body, dict):
+        return err("Body must be a JSON object.", "invalid_request_error", 400)
+
+    provider_hint = body.pop("provider", None) or request.headers.get("x-provider")
+    if provider_hint is not None and not isinstance(provider_hint, str):
+        return err("'provider' must be a string.", "invalid_request_error", 400)
+    model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        return err(f"'model' must be a string for {capability}.", "invalid_request_error", 400)
+
+    if capability == "rerank":
+        if not isinstance(body.get("query"), str) or not body["query"].strip():
+            return err("'query' must be a non-empty string.", "invalid_request_error", 400)
+        docs = body.get("documents")
+        if not isinstance(docs, list) or not docs:
+            return err("'documents' must be a non-empty list.", "invalid_request_error", 400)
+    elif capability == "moderation":
+        inp = body.get("input")
+        if not (isinstance(inp, str) and inp) and not (isinstance(inp, list) and inp):
+            return err("'input' must be a non-empty string or list.", "invalid_request_error", 400)
+
+    try:
+        resolution, attempts = plan_capability_attempts(ctx, capability, model, provider_hint, require_path=True)
+    except ValueError as exc:
+        return err(str(exc), "invalid_request_error", 400)
+    if not resolution.providers:
+        return err(
+            f"Unknown {capability} model. Select a {capability} provider with X-Provider or a provider/model prefix.",
+            "not_found_error",
+            404,
+        )
+
+    if not attempts:
+        return err(f"No usable key for this {capability} route. Check `synckey keys`.", "no_available_keys", 503)
+
+    retry_after = cooling_retry_after(ctx, attempts)
+    if retry_after is not None:
+        return cooling_error(retry_after)
+
+    client: httpx.AsyncClient = request.app.state.client
+    writer = request.app.state.writer
+    last_err, last_status = "unknown", 502
+    count = 0
+    for count, attempt in enumerate(available_attempts(ctx, attempts), start=1):
+        attempt_model = attempt.model or resolution.bare_model
+        body["model"] = attempt_model
+        path = attempt.provider.capability_path(capability)
+        assert path is not None
+        try:
+            base_url = attempt.provider.resolve_base_url().rstrip("/")
+        except ValueError as exc:
+            last_err, last_status = str(exc), 400
+            continue
+        url = f"{base_url}/{path.lstrip('/')}"
+        headers = {
+            "Content-Type": "application/json",
+            **attempt.provider.auth_headers(attempt.secret),
+        }
+        params = attempt.provider.auth_params(attempt.secret)
+        ctx.pool.consume(attempt.key_id, 0)
+        started = time.perf_counter()
+        try:
+            resp = await client.post(url, json=body, headers=headers, params=params)
+        except httpx.HTTPError:
+            ctx.pool.on_failure(attempt.key_id)
+            last_err, last_status = "Upstream connection failed.", 502
+            continue
+
+        latency = int((time.perf_counter() - started) * 1000)
+        media = resp.headers.get("content-type", "application/json")
+        if resp.is_success:
+            ctx.pool.on_success(attempt.key_id)
+            tokens = extract_usage(resp.content)
+            doc_count: int | None = None
+            if capability == "rerank" and isinstance(body.get("documents"), list):
+                doc_count = len(body["documents"])
+            elif capability == "moderation":
+                inp = body.get("input")
+                doc_count = len(inp) if isinstance(inp, list) else 1
+            writer.record(
+                provider=attempt.provider_id,
+                model=attempt_model,
+                key_id=attempt.key_id,
+                prompt_tokens=tokens[0],
+                completion_tokens=tokens[1],
+                total_tokens=tokens[2],
+                documents=doc_count,
+                status_code=resp.status_code,
+                latency_ms=latency,
+                tier=resolution.tier,
+                capability=capability,
+            )
+            return Response(content=resp.content, media_type=media, status_code=resp.status_code)
+
+        retriable, last_err, last_status = classify_failure(
+            ctx, writer, attempt, resp, resolution, attempt_model, latency,
+            error_message=f"HTTP {resp.status_code} from {attempt.provider_id}.",
+            mark_model_unavailable=False,
+        )
+        if not retriable:
+            return Response(content=resp.content, media_type=media, status_code=resp.status_code)
+
+    return err(
+        f"All {count} {capability} attempts failed. Last: {last_err}",
+        "upstream_exhausted",
+        last_status if last_status >= 400 else 502,
+        retry_after=cooling_retry_after(ctx, attempts),
+    )
+
+
 def classify_failure(
     ctx: Context,
     writer: UsageWriter,
@@ -702,7 +939,7 @@ def classify_failure(
         ctx.pool.on_failure(attempt.key_id)
         return True, text, resp.status_code
 
-    if resp.status_code == 404 and mark_model_unavailable:
+    if resp.status_code in (404, 410) and mark_model_unavailable:
         # Upstream advertised the model but cannot actually serve it; keep it
         # out of /v1/models so clients don't register a dead model.
         ctx.router.mark_unavailable(attempt.provider_id, model)

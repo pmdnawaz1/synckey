@@ -1,4 +1,4 @@
-﻿# synckey
+# synckey
 
 <h1 align="center">
   <img src="https://img.shields.io/github/stars/pmdnawaz1/synckey?style=flat&color=20MDFF" alt="Stars"/>
@@ -211,6 +211,13 @@ response = llm.invoke("Hello!")
 | `/v1/embeddings` | POST | Yes | Embeddings |
 | `/v1/completions` | POST | Yes | Legacy completions |
 | `/v1/audio/transcriptions` | POST | Yes | Speech-to-text through a transcription provider |
+| `/v1/audio/translations` | POST | Yes | Audio translation through a translation provider |
+| `/v1/audio/speech` | POST | Yes | Text-to-speech with streaming binary audio response |
+| `/v1/images/understand` | POST | Yes | Multimodal image understanding via vision models |
+| `/v1/images/generations` | POST | Yes | Text-to-image generation |
+| `/v1/images/edits` | POST | Yes | Multipart image editing |
+| `/v1/rerank` | POST | Yes | Document reranking |
+| `/v1/moderations` | POST | Yes | Content moderation |
 | `/v1/models` | GET | Yes | List available models |
 | `/v1/usage` | GET | Yes | Token usage and transcription duration totals |
 | `/v1/events` | GET | Yes | Recent routing events |
@@ -244,10 +251,85 @@ ID. Key failover also applies to transcription. An unpinned request can fail
 over across providers that serve the same model when cross-provider fallback
 is enabled. Supported audio formats and form options depend on the upstream.
 
-Successful transcriptions contribute to `audio_seconds` in `/v1/usage` and
-`synckey usage` when the provider reports a duration or SyncKey can read it
-from the upload. On upstreams with verbose JSON support, you can request
-`response_format=verbose_json` to get provider-supplied duration metadata.
+Successful transcriptions and translations contribute to `audio_seconds` in
+`/v1/usage` and `synckey usage` when the provider reports a duration or SyncKey
+can read it from the upload. On upstreams with verbose JSON support, you can
+request `response_format=verbose_json` to get provider-supplied duration
+metadata.
+
+### Specialized Capability Endpoints
+
+SyncKey classifies models per capability (`chat`, `completion`, `reasoning`,
+`embedding`, `rerank`, `transcription`, `translation`, `speech`, `vision`,
+`image_generation`, `image_editing`, `moderation`, `tool_calling`, `planning`)
+separately from general provider ownership `patterns`. Runtime catalog metadata
+is used when available (OpenRouter, GitHub Models, Ollama) alongside verified
+per-provider model patterns.
+
+- **`POST /v1/audio/translations`**: Multipart upload (`file`, `model`) routed
+  strictly to `translation`-capable models (e.g., `whisper-1` on OpenAI,
+  `whisper-large-v3` on Groq). Records `audio_seconds` and tokens if returned.
+- **`POST /v1/audio/speech`**: JSON (`model`, `input`, `voice`, etc.) routed to
+  `speech` models (e.g., `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`). Streams binary
+  audio directly without buffering and records input `characters`.
+- **`POST /v1/images/understand`**: JSON (`model`, `prompt`, plus `image_url`,
+  `image`, or `images` with `http(s)://` URLs or `data:image/...;base64,...`
+  URIs). Blocks private/loopback/link-local SSRF URLs and non-vision models.
+  Routes through the provider's chat endpoint (`/chat/completions`) and returns
+  `object: "image.understanding"` with top-level `text`, `choices`, and `usage`.
+- **`POST /v1/images/generations`**: JSON (`model`, `prompt`, `n`, `size`, etc.)
+  routed to `image_generation` models (`dall-e-2`, `dall-e-3`, `gpt-image-1`,
+  `grok-2-image`, `imagen-*`, `FLUX.1-*`). Records generated `images` count.
+- **`POST /v1/images/edits`**: Multipart upload (`model`, `prompt`, `image`,
+  optional `mask`) up to 26 MiB, routed strictly to `image_editing` models
+  (`dall-e-2`, `gpt-image-1`). Records edited `images` count.
+- **`POST /v1/rerank`** & **`POST /v1/moderations`**: JSON endpoints routed to
+  `rerank` (e.g., Cohere `/rerank`, NVIDIA `/ranking`) and `moderation`
+  (OpenAI, Mistral `/moderations`) models, recording `documents` and tokens.
+
+Custom providers in `config.toml` (`[[providers]]`) can declare a
+`[providers.capabilities.<name>]` table with `path` and `models` regexes.
+
+### Built-in Providers
+
+| Provider ID | Type | Auth | Discovery | Env Variables | Supported Capabilities |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `openai` | OpenAI-compatible | Bearer | `GET /models` | `OPENAI_API_KEY` | `chat`, `completion`, `reasoning`, `vision`, `tool_calling`, `planning`, `embedding`, `transcription`, `translation`, `speech`, `image_generation`, `image_editing`, `moderation` |
+| `gemini` | OpenAI-compatible | Bearer | `GET /models` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling`, `planning`, `embedding`, `image_generation` |
+| `anthropic` | OpenAI-compatible | `x-api-key` | `GET /models` | `ANTHROPIC_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling`, `planning` |
+| `groq` | OpenAI-compatible | Bearer | `GET /models` | `GROQ_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling`, `transcription`, `translation` |
+| `mistral` | OpenAI-compatible | Bearer | `GET /models` | `MISTRAL_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling`, `embedding`, `moderation`, `transcription` |
+| `cohere` | OpenAI-compatible | Bearer | `GET /models` | `COHERE_API_KEY`, `CO_API_KEY` | `chat`, `vision`, `tool_calling`, `embedding`, `rerank` |
+| `cerebras` | OpenAI-compatible | Bearer | `GET /models` | `CEREBRAS_API_KEY` | `chat`, `reasoning`, `tool_calling` |
+| `nvidia` | OpenAI-compatible | Bearer | `GET /models` | `NVIDIA_API_KEY`, `NVIDIA_NIM_API_KEY` | `chat`, `reasoning`, `embedding`, `rerank`, `vision`, `tool_calling` |
+| `github` | OpenAI-compatible | Bearer | `GET /catalog/models` | `GITHUB_TOKEN`, `GITHUB_MODELS_TOKEN` | `chat`, `reasoning`, `vision`, `tool_calling` (+ runtime metadata) |
+| `openrouter` | OpenAI-compatible | Bearer | `GET /models` | `OPENROUTER_API_KEY` | `transcription` (pinned) + runtime catalog capabilities |
+| `together` | OpenAI-compatible | Bearer | `GET /models` | `TOGETHER_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling`, `embedding`, `image_generation` |
+| `deepseek` | OpenAI-compatible | Bearer | `GET /models` | `DEEPSEEK_API_KEY` | `chat`, `reasoning`, `tool_calling`, `planning` |
+| `xai` | OpenAI-compatible | Bearer | `GET /models` | `XAI_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling`, `image_generation` |
+| `sambanova` | OpenAI-compatible | Bearer | `GET /models` | `SAMBANOVA_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling` |
+| `ollama` | OpenAI-compatible | None | `GET /models` | `OLLAMA_HOST` | Runtime catalog capabilities |
+| `fireworks` | OpenAI-compatible | Bearer | `GET /models` | `FIREWORKS_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling`, `embedding` |
+| `deepinfra` | OpenAI-compatible | Bearer | `GET /models` | `DEEPINFRA_API_KEY`, `DEEPINFRA_TOKEN` | `chat`, `reasoning`, `vision`, `tool_calling`, `embedding` |
+| `nebius` | OpenAI-compatible | Bearer | `GET /models` | `NEBIUS_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling`, `embedding` |
+| `huggingface` | OpenAI-compatible | Bearer | `GET /models` | `HF_TOKEN`, `HUGGINGFACE_API_KEY` | Runtime `/models` catalog + explicit `huggingface/` prefix |
+| `cloudflare` | Partial OpenAI-compat | Bearer + `CLOUDFLARE_ACCOUNT_ID` | Paginated `/models/search` | `CLOUDFLARE_API_TOKEN` | `chat`, `reasoning`, `embedding` |
+| `bedrock` | Native (Converse) | AWS SigV4 (`access_key:secret_key[:token]`) | `GET /foundation-models` | `AWS_ACCESS_KEY_ID`, `AWS_REGION` | `chat`, `reasoning`, `vision`, `tool_calling` (non-streaming) |
+| `minimax` | OpenAI-compatible | Bearer | None | `MINIMAX_API_KEY` | `chat`, `reasoning`, `tool_calling` |
+| `alibaba` | OpenAI-compatible | Bearer | `GET /models` | `DASHSCOPE_API_KEY`, `ALIBABA_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling`, `embedding` |
+| `moonshot` | OpenAI-compatible | Bearer | `GET /models` | `MOONSHOT_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling` |
+| `zai` | OpenAI-compatible | Bearer | None | `ZAI_API_KEY`, `ZHIPU_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling`, `embedding` |
+| `novita` | OpenAI-compatible | Bearer | `GET /models` | `NOVITA_API_KEY` | `chat`, `reasoning`, `tool_calling` |
+| `hyperbolic` | OpenAI-compatible | Bearer | `GET /models` | `HYPERBOLIC_API_KEY` | `chat`, `reasoning`, `vision` |
+| `baseten` | OpenAI-compatible | Bearer | `GET /models` | `BASETEN_API_KEY` | `chat`, `reasoning`, `tool_calling` |
+| `friendli` | OpenAI-compatible | Bearer | `GET /models` | `FRIENDLI_TOKEN`, `FRIENDLI_API_KEY` | `chat`, `reasoning`, `tool_calling` |
+| `siliconflow` | OpenAI-compatible | Bearer | `GET /models` | `SILICONFLOW_API_KEY` | `chat`, `reasoning`, `vision`, `tool_calling`, `embedding`, `rerank` |
+| `perplexity` | Partial OpenAI-compat | Bearer | None | `PERPLEXITY_API_KEY`, `PPLX_API_KEY` | `chat`, `reasoning` (search-grounded; no generic `tool_calling`) |
+| `elevenlabs` | Specialist Audio | `xi-api-key` | `GET /models` | `ELEVENLABS_API_KEY` | `speech`, `transcription` |
+| `deepgram` | Specialist Audio | `Token` | None | `DEEPGRAM_API_KEY` | `transcription`, `speech` |
+| `cartesia` | Specialist Audio | `X-API-Key` + `Cartesia-Version` | None | `CARTESIA_API_KEY` | `speech` |
+| `fal` | Specialist Async | `Key` | None | `FAL_KEY` | `image_generation` (async queue polling); `video_generation` classified only |
+| `replicate` | Specialist Async | Bearer | Paginated `GET /models` | `REPLICATE_API_TOKEN` | `image_generation` (async prediction polling) |
 
 JSON request bodies are limited to 8 MiB by default. Set
 `gateway.max_json_body_bytes` in `config.toml` to change the limit.

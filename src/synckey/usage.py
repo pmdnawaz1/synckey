@@ -46,6 +46,11 @@ class UsageWriter:
         tier: int | None = None,
         error: str | None = None,
         audio_seconds: float | None = None,
+        capability: str | None = None,
+        reasoning_tokens: int | None = None,
+        characters: int | None = None,
+        images: int | None = None,
+        documents: int | None = None,
     ) -> None:
         row = (
             time.time(),
@@ -62,6 +67,11 @@ class UsageWriter:
             tier,
             error,
             audio_seconds,
+            capability,
+            reasoning_tokens,
+            characters,
+            images,
+            documents,
         )
         try:
             self.queue.put_nowait(row)

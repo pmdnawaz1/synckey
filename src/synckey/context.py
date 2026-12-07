@@ -9,7 +9,7 @@ from .crypto import SecretBox
 from .db import Database
 from .keypool import KeyPool
 from .prefs import Prefs
-from .providers import BUILTIN, Provider
+from .providers import BUILTIN, Capability, Provider
 from .router import Router
 from .state import StateStore
 from .tiers import load_overrides
@@ -20,18 +20,32 @@ def merged_providers(settings: Settings) -> dict[str, Provider]:
     for spec in settings.custom_providers:
         try:
             previous = providers.get(spec["id"])
+            caps = dict(previous.capabilities) if previous else {}
+            for cname, cspec in spec.get("capabilities", {}).items():
+                if isinstance(cspec, dict):
+                    caps[cname] = Capability(
+                        path=cspec.get("path"),
+                        models=tuple(cspec.get("models", ())),
+                    )
+            t_path = spec.get("transcription_path", previous.transcription_path if previous else None)
+            t_models = tuple(spec.get("transcription_models", previous.transcription_models if previous else ()))
+            if "transcription_path" in spec or "transcription_models" in spec:
+                caps["transcription"] = Capability(t_path, t_models)
             prov = Provider(
                 id=spec["id"],
                 name=spec.get("name", spec["id"]),
                 base_url=spec["base_url"],
-                models_path=spec.get("models_path", "/models"),
+                models_path=spec.get("models_path", previous.models_path if previous else "/models"),
                 env=tuple(spec.get("env", ())),
                 patterns=tuple(spec.get("patterns", ())),
-                auth=spec.get("auth", "bearer"),
+                auth=spec.get("auth", previous.auth if previous else "bearer"),
                 signup=spec.get("signup", ""),
                 notes=spec.get("notes", ""),
-                transcription_path=spec.get("transcription_path", previous.transcription_path if previous else None),
-                transcription_models=tuple(spec.get("transcription_models", previous.transcription_models if previous else ())),
+                transcription_path=t_path,
+                transcription_models=t_models,
+                capabilities=caps,
+                extra_headers=dict(spec.get("extra_headers", previous.extra_headers if previous else {})),
+                adapter=spec.get("adapter", previous.adapter if previous else None),
             )
             providers[prov.id] = prov
         except KeyError:

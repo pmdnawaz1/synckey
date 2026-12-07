@@ -42,7 +42,12 @@ CREATE TABLE IF NOT EXISTS usage (
     stream            INTEGER NOT NULL DEFAULT 0,
     tier              INTEGER,
     error             TEXT,
-    audio_seconds     REAL
+    audio_seconds     REAL,
+    capability        TEXT,
+    reasoning_tokens  INTEGER,
+    characters        INTEGER,
+    images            INTEGER,
+    documents         INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -94,9 +99,10 @@ CREATE TABLE IF NOT EXISTS routing_chains (
 
 USAGE_COLS = (
     "ts, provider, model, key_id, prompt_tokens, completion_tokens, "
-    "total_tokens, cost_usd, status_code, latency_ms, stream, tier, error, audio_seconds"
+    "total_tokens, cost_usd, status_code, latency_ms, stream, tier, error, "
+    "audio_seconds, capability, reasoning_tokens, characters, images, documents"
 )
-USAGE_INSERT = f"INSERT INTO usage({USAGE_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+USAGE_INSERT = f"INSERT INTO usage({USAGE_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 
 
 def tune(conn: sqlite3.Connection) -> None:
@@ -134,9 +140,17 @@ class Database:
         self.conn.executescript(SCHEMA)
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
-            columns = self.conn.execute("PRAGMA table_info(usage)").fetchall()
-            if not any(column["name"] == "audio_seconds" for column in columns):
-                self.conn.execute("ALTER TABLE usage ADD COLUMN audio_seconds REAL")
+            columns = {column["name"] for column in self.conn.execute("PRAGMA table_info(usage)").fetchall()}
+            for col_name, col_type in (
+                ("audio_seconds", "REAL"),
+                ("capability", "TEXT"),
+                ("reasoning_tokens", "INTEGER"),
+                ("characters", "INTEGER"),
+                ("images", "INTEGER"),
+                ("documents", "INTEGER"),
+            ):
+                if col_name not in columns:
+                    self.conn.execute(f"ALTER TABLE usage ADD COLUMN {col_name} {col_type}")
 
     def close(self) -> None:
         self.conn.close()

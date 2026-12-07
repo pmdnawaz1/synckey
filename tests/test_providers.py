@@ -66,3 +66,48 @@ def test_providers_without_flag_keep_reasoning():
     BUILTIN["openai"].sanitize_messages(body)
     assert body["messages"][0]["reasoning_content"] == "keep me"
     assert body["messages"][0]["reasoning"] == "keep me"
+
+
+def test_capability_classification_and_negative_cases():
+    openai = BUILTIN["openai"]
+    assert openai.matches_capability("chat", "gpt-4o")
+    assert openai.matches_capability("vision", "gpt-4o")
+    assert openai.matches_capability("tool_calling", "gpt-4o")
+    assert not openai.matches_capability("reasoning", "gpt-4o")
+    assert not openai.matches_capability("vision", "gpt-3.5-turbo")
+
+    assert openai.matches_capability("reasoning", "o3")
+    assert openai.matches_capability("planning", "o3")
+    assert openai.matches_capability("image_generation", "dall-e-3")
+    assert not openai.matches_capability("image_editing", "dall-e-3")
+    assert openai.matches_capability("image_editing", "gpt-image-1")
+    assert openai.matches_capability("translation", "whisper-1")
+    assert not openai.matches_capability("translation", "gpt-4o-transcribe")
+    assert openai.matches_capability("speech", "tts-1-hd")
+    assert openai.matches_capability("moderation", "omni-moderation-latest")
+
+    groq = BUILTIN["groq"]
+    assert groq.matches_capability("transcription", "whisper-large-v3-turbo")
+    assert groq.matches_capability("translation", "whisper-large-v3")
+    assert not groq.matches_capability("translation", "whisper-large-v3-turbo")
+
+    cohere = BUILTIN["cohere"]
+    assert cohere.matches_capability("rerank", "rerank-v3.5")
+    assert cohere.capability_path("rerank") == "/rerank"
+    assert BUILTIN["nvidia"].capability_path("rerank") == "/ranking"
+
+
+def test_custom_provider_capabilities(synckey_home):
+    from synckey.config import Settings
+    from synckey.context import merged_providers
+
+    s = Settings(custom_providers=[{
+        "id": "myimg",
+        "base_url": "https://img.example.com/v1",
+        "capabilities": {
+            "image_generation": {"path": "/gen", "models": ["flux-custom"]},
+        },
+    }])
+    provs = merged_providers(s)
+    assert provs["myimg"].matches_capability("image_generation", "flux-custom")
+    assert provs["myimg"].capability_path("image_generation") == "/gen"

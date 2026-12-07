@@ -22,6 +22,7 @@ GLOBAL_DEFAULT = "global_default_model"
 PROVIDER_DEFAULTS = "provider_defaults"
 ALIASES = "aliases"
 TIER_OVERRIDES = "tier_overrides_db"
+CAPABILITY_MODELS = "capability_models"
 
 
 class Prefs:
@@ -78,5 +79,23 @@ class Prefs:
         if model.lower() in t:
             del t[model.lower()]
             self.db.set_json(TIER_OVERRIDES, t)
+            return True
+        return False
+
+    # per-capability model priority
+    def capability_models(self) -> dict[str, list[str]]:
+        raw = self.db.get_json(CAPABILITY_MODELS, {}) or {}
+        return {str(k).lower(): list(v) for k, v in raw.items() if isinstance(v, list)}
+
+    def set_capability_models(self, capability: str, models: list[str]) -> None:
+        c = self.capability_models()
+        c[capability.lower()] = list(models)
+        self.db.set_json(CAPABILITY_MODELS, c)
+
+    def remove_capability_models(self, capability: str) -> bool:
+        c = self.capability_models()
+        if capability.lower() in c:
+            del c[capability.lower()]
+            self.db.set_json(CAPABILITY_MODELS, c)
             return True
         return False

@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 
 import httpx
+
+from .adapters import aws_region, sign_aws_v4
 
 from .config import Settings
 from .db import Database
@@ -66,6 +69,92 @@ def parse_model_ids(payload: dict) -> list[str]:
     return []
 
 
+def _extract_item_capabilities(item: dict) -> set[str]:
+    """Extract normalized capability names from OpenRouter/GitHub/Ollama model metadata."""
+    caps: set[str] = set()
+    # OpenRouter architecture / supported_parameters
+    arch = item.get("architecture")
+    if isinstance(arch, dict):
+        in_mods = arch.get("input_modalities") or []
+        out_mods = arch.get("output_modalities") or []
+        modality = str(arch.get("modality") or "").lower()
+        if "text" in out_mods or "->text" in modality:
+            caps.add("chat")
+        if "image" in in_mods or "image" in modality.split("->")[0]:
+            caps.add("vision")
+        if "image" in out_mods or "->image" in modality:
+            caps.add("image_generation")
+        if "audio" in in_mods:
+            caps.add("transcription")
+        if "audio" in out_mods:
+            caps.add("speech")
+    params = item.get("supported_parameters")
+    if isinstance(params, list):
+        p_set = {str(p).lower() for p in params}
+        if "tools" in p_set:
+            caps.add("tool_calling")
+        if "reasoning" in p_set or "include_reasoning" in p_set:
+            caps.add("reasoning")
+
+    # GitHub Models / Ollama catalog fields
+    in_sup = item.get("supported_input_modalities")
+    if isinstance(in_sup, list):
+        s = {str(m).lower() for m in in_sup}
+        if "text" in s:
+            caps.add("chat")
+        if "image" in s:
+            caps.add("vision")
+        if "audio" in s:
+            caps.add("transcription")
+    out_sup = item.get("supported_output_modalities")
+    if isinstance(out_sup, list):
+        s = {str(m).lower() for m in out_sup}
+        if "embeddings" in s or "embedding" in s:
+            caps.add("embedding")
+            caps.discard("chat")
+    for field_name in ("capabilities", "tags"):
+        raw = item.get(field_name)
+        if isinstance(raw, list):
+            for entry in raw:
+                val = str(entry).lower().replace("-", "_")
+                if val in ("reasoning", "vision", "embedding", "chat", "completion", "rerank", "moderation"):
+                    caps.add(val)
+                elif val in ("tool_calling", "tools"):
+                    caps.add("tool_calling")
+                elif val == "embeddings":
+                    caps.add("embedding")
+                elif val == "agents":
+                    caps.add("planning")
+    return caps
+
+
+def parse_model_metadata(payload: dict | list) -> tuple[list[str], dict[str, set[str]]]:
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = payload.get("data") if isinstance(payload.get("data"), list) else payload.get("models")
+    else:
+        return [], {}
+    if not isinstance(items, list):
+        return [], {}
+    ids: list[str] = []
+    meta: dict[str, set[str]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mid = item.get("id") or item.get("model_id") or item.get("name")
+        if not mid:
+            continue
+        mid_str = str(mid)
+        ids.append(mid_str)
+        caps = _extract_item_capabilities(item)
+        if item.get("can_do_text_to_speech"):
+            caps.add("speech")
+        if caps:
+            meta[mid_str] = caps
+    return ids, meta
+
+
 class Router:
     def __init__(
         self,
@@ -81,6 +170,7 @@ class Router:
         self._known_ids = set(providers)
         self._index: dict[str, set[str]] = {}
         self._tier_index: dict[int, list[str]] = {}  # tier -> [model_ids in index]
+        self._model_capabilities: dict[tuple[str, str], set[str]] = {}
         self._unavailable: set[tuple[str, str]] = set()  # (provider, model) known 404s
         self._index_built_at: float = 0.0
         # User defaults/aliases are read once at startup (hot-path: no per-request
@@ -89,6 +179,7 @@ class Router:
         self._aliases: dict[str, str] = {}
         self._global_default: str | None = None
         self._provider_defaults: dict[str, str] = {}
+        self._capability_models: dict[str, list[str]] = {}
         self.reload_prefs()
         self._load_cached_index()
 
@@ -98,6 +189,12 @@ class Router:
         self._provider_defaults = {
             k.lower(): v for k, v in self.prefs.provider_defaults().items()
         }
+        merged_caps = {k.lower(): list(v) for k, v in self.settings.capability_models.items()}
+        merged_caps.update(self.prefs.capability_models())
+        self._capability_models = merged_caps
+
+    def capability_model_priority(self, capability: str) -> list[str]:
+        return list(self._capability_models.get(capability.lower(), []))
 
     def _load_cached_index(self) -> None:
         raw = self.db.get_meta("model_index")
@@ -107,17 +204,29 @@ class Router:
             data = json.loads(raw)
             self._index = {m: set(ps) for m, ps in data.get("index", {}).items()}
             self._index_built_at = data.get("built_at", 0.0)
+            raw_caps = data.get("capabilities", {})
+            self._model_capabilities = {
+                (pid, m): set(cs)
+                for pid, models in raw_caps.items()
+                for m, cs in models.items()
+            }
             self._rebuild_tier_index()
         except (ValueError, KeyError):
             self._index = {}
+            self._model_capabilities = {}
 
     def _save_cached_index(self) -> None:
+        caps_out: dict[str, dict[str, list[str]]] = {}
+        for (pid, m), cs in self._model_capabilities.items():
+            if cs:
+                caps_out.setdefault(pid, {})[m] = sorted(cs)
         self.db.set_meta(
             "model_index",
             json.dumps(
                 {
                     "built_at": self._index_built_at,
                     "index": {m: sorted(ps) for m, ps in self._index.items()},
+                    "capabilities": caps_out,
                 }
             ),
         )
@@ -148,6 +257,7 @@ class Router:
         configured = self.db.providers_with_keys()
         index: dict[str, set[str]] = {}
         discovered: dict[str, list[str]] = {}
+        model_caps: dict[tuple[str, str], set[str]] = {}
         secrets: dict[str, str | None] = {}
         for pid in configured:
             try:
@@ -156,15 +266,27 @@ class Router:
                 secrets[pid] = None
         async with httpx.AsyncClient(timeout=30.0) as client:
             results = await asyncio.gather(
-                *(self._fetch_models(client, pid, secrets[pid]) for pid in configured),
+                *(self._fetch_models_with_meta(client, pid, secrets[pid]) for pid in configured),
                 return_exceptions=True,
             )
         for pid, result in zip(configured, results):
-            models = [] if isinstance(result, Exception) else result
+            if isinstance(result, Exception):
+                # Preserve previously cached models when a provider refresh fails.
+                prev_models = [m for m, ps in self._index.items() if pid in ps]
+                discovered[pid] = prev_models
+                for m in prev_models:
+                    index.setdefault(m, set()).add(pid)
+                    if (pid, m) in self._model_capabilities:
+                        model_caps[(pid, m)] = self._model_capabilities[(pid, m)]
+                continue
+            models, meta = result
             discovered[pid] = models
             for m in models:
                 index.setdefault(m, set()).add(pid)
+            for m, cs in meta.items():
+                model_caps[(pid, m)] = cs
         self._index = index
+        self._model_capabilities = model_caps
         self._index_built_at = time.time()
         self._unavailable.clear()
         self._rebuild_tier_index()
@@ -172,15 +294,96 @@ class Router:
         return discovered
 
     async def _fetch_models(self, client: httpx.AsyncClient, pid: str, secret: str | None) -> list[str]:
+        models, _ = await self._fetch_models_with_meta(client, pid, secret)
+        return models
+
+    async def _fetch_models_with_meta(
+        self, client: httpx.AsyncClient, pid: str, secret: str | None
+    ) -> tuple[list[str], dict[str, set[str]]]:
         prov = self.providers[pid]
+        if prov.models_path is None:
+            return [], {}
         if not secret and prov.auth != "none":
-            return []
-        url = prov.base_url.rstrip("/") + prov.models_path
+            return [], {}
+
+        if prov.adapter == "cloudflare":
+            account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+            if not account_id:
+                return [], {}
+            ids: list[str] = []
+            meta: dict[str, set[str]] = {}
+            page = 1
+            while page <= 10:
+                url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/models/search"
+                resp = await client.get(url, headers=prov.auth_headers(secret or ""), params={"page": page, "per_page": 100})
+                resp.raise_for_status()
+                payload = resp.json()
+                items = payload.get("result") or []
+                for item in items:
+                    if not isinstance(item, dict) or not item.get("name"):
+                        continue
+                    name = str(item["name"])
+                    ids.append(name)
+                    task = ((item.get("task") or {}).get("name") or "").lower()
+                    if "text generation" in task:
+                        meta[name] = {"chat"}
+                    elif "embedding" in task:
+                        meta[name] = {"embedding"}
+                    elif "text-to-image" in task:
+                        meta[name] = {"image_generation"}
+                total_pages = ((payload.get("result_info") or {}).get("total_pages")) or 1
+                if page >= total_pages or not items:
+                    break
+                page += 1
+            return ids, meta
+
+        if prov.adapter == "bedrock":
+            reg = aws_region()
+            url = f"https://bedrock.{reg}.amazonaws.com/foundation-models"
+            headers = sign_aws_v4("GET", url, secret or "", service="bedrock", region=reg)
+            resp = await client.get(url, headers=headers)
+            resp.raise_for_status()
+            ids = []
+            meta = {}
+            for item in resp.json().get("modelSummaries") or []:
+                if not isinstance(item, dict) or not item.get("modelId"):
+                    continue
+                mid = str(item["modelId"])
+                ids.append(mid)
+                in_m = {str(m).upper() for m in (item.get("inputModalities") or ())}
+                out_m = {str(m).upper() for m in (item.get("outputModalities") or ())}
+                caps: set[str] = set()
+                if "TEXT" in out_m:
+                    caps.add("chat")
+                if "IMAGE" in in_m:
+                    caps.add("vision")
+                if "EMBEDDING" in out_m:
+                    caps.add("embedding")
+                if caps:
+                    meta[mid] = caps
+            return ids, meta
+
+        if prov.adapter == "replicate":
+            ids = []
+            next_url: str | None = f"{prov.resolve_base_url().rstrip('/')}{prov.models_path}"
+            pages = 0
+            while next_url and pages < 10:
+                resp = await client.get(next_url, headers=prov.auth_headers(secret or ""))
+                resp.raise_for_status()
+                payload = resp.json()
+                for item in payload.get("results") or []:
+                    if isinstance(item, dict) and item.get("owner") and item.get("name"):
+                        ids.append(f"{item['owner']}/{item['name']}")
+                next_url = payload.get("next") if isinstance(payload.get("next"), str) else None
+                pages += 1
+            return ids, {}
+
+        url = prov.resolve_base_url().rstrip("/") + prov.models_path
         resp = await client.get(
             url, headers=prov.auth_headers(secret or ""), params=prov.auth_params(secret or "")
         )
         resp.raise_for_status()
-        return parse_model_ids(resp.json())
+        return parse_model_metadata(resp.json())
 
     def resolve(self, model: str, floor: int | None = None) -> Resolution:
         tier = model_tier(model)
@@ -243,7 +446,11 @@ class Router:
         return v
 
     def resolve_full(
-        self, model: str | None, provider_hint: str | None, floor: int | None
+        self,
+        model: str | None,
+        provider_hint: str | None,
+        floor: int | None,
+        capability: str | None = None,
     ) -> Resolution | None:
         """Request-time resolution with defaults, aliases, and a provider hint.
 
@@ -252,7 +459,8 @@ class Router:
             candidate providers (or, if the model is otherwise unroutable, picks
             the hinted provider).
           - A missing/`default`/`auto` model falls back to the provider's default
-            (when a provider is named) or the global default.
+            (when a provider is named), the per-capability priority list (if
+            configured), or the global default.
 
         Returns None only when no model can be determined at all (no model given
         and no default configured). An undetermined-but-named model comes back as
@@ -261,7 +469,12 @@ class Router:
         hint = provider_hint.lower() if provider_hint else None
         chosen = model
         if not chosen or chosen.lower() in ("default", "auto"):
-            chosen = (self._provider_defaults.get(hint) if hint else None) or self._global_default
+            cap_models = self._capability_models.get(capability.lower(), []) if capability else []
+            chosen = (
+                (self._provider_defaults.get(hint) if hint else None)
+                or (cap_models[0] if cap_models else None)
+                or self._global_default
+            )
             if not chosen:
                 return None
 
@@ -286,6 +499,74 @@ class Router:
         self._index_built_at = time.time()
         self._rebuild_tier_index()
         self._save_cached_index()
+
+    def supports_capability(self, provider_id: str, model: str, capability: str) -> bool:
+        prov = self.providers.get(provider_id)
+        if not prov:
+            return False
+        runtime_caps = self._model_capabilities.get((provider_id, model))
+        if runtime_caps is not None:
+            return capability in runtime_caps
+        return prov.matches_capability(capability, model)
+
+    def model_capabilities(self, provider_id: str, model: str) -> set[str]:
+        prov = self.providers.get(provider_id)
+        if not prov:
+            return set()
+        runtime_caps = self._model_capabilities.get((provider_id, model))
+        if runtime_caps is not None:
+            return set(runtime_caps)
+        return {name for name in prov.capabilities if prov.matches_capability(name, model)}
+
+    def resolve_capability(
+        self,
+        model: str,
+        capability: str,
+        provider_hint: str | None = None,
+        *,
+        require_path: bool = False,
+        default_path: str | None = None,
+    ) -> Resolution:
+        """Resolve a model for a specific capability without falling back to generic patterns."""
+        concrete = self.materialize(model) or model
+        original = concrete
+        prefix, bare_model = split_provider_prefix(concrete, self._known_ids)
+        if provider_hint is not None:
+            provider_id = provider_hint.strip().lower()
+            if prefix == provider_id and not self.supports_capability(provider_id, original, capability):
+                concrete = bare_model
+        else:
+            provider_id = prefix
+            if prefix and not self.supports_capability(prefix, original, capability):
+                concrete = bare_model
+
+        if not concrete or not concrete.isprintable() or concrete != concrete.strip():
+            raise ValueError(f"Send a valid {capability} model ID.")
+
+        if provider_id is not None:
+            prov = self.providers.get(provider_id)
+            if not prov:
+                raise ValueError(f"The selected provider does not support {capability}.")
+            if require_path and not prov.capability_path(capability, default_path):
+                raise ValueError(f"The selected provider does not support {capability}.")
+            if prov.capabilities.get(capability) or (provider_id, concrete) in self._model_capabilities:
+                if not self.supports_capability(provider_id, concrete, capability):
+                    # Allow explicit pinned model on aggregator providers with empty model patterns (e.g., OpenRouter)
+                    cap = prov.capabilities.get(capability)
+                    if not (cap and not cap.models):
+                        raise ValueError(f"Model '{concrete}' on '{provider_id}' does not support {capability}.")
+            elif require_path and not prov.capability_path(capability, default_path):
+                raise ValueError(f"The selected provider does not support {capability}.")
+            return Resolution(concrete, [provider_id], "provider", tier=model_tier(concrete))
+
+        providers = [
+            pid
+            for pid, prov in self.providers.items()
+            if (not require_path or prov.capability_path(capability, default_path))
+            and self.supports_capability(pid, concrete, capability)
+        ]
+        ordered = order_by_priority(providers, self.settings.provider_priority)
+        return Resolution(concrete, ordered, f"capability:{capability}", tier=model_tier(concrete))
 
     def tier_alternatives(self, tier: int, floor: int, exclude_model: str) -> list[tuple[str, str]]:
         """Find (model, provider) pairs in the index at the given tier (and >= floor).

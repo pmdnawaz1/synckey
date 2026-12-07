@@ -46,6 +46,8 @@ class Settings:
     max_json_body_bytes: int = 8 * 1024 * 1024
     # Fallback: ordered preference when several providers serve the same model.
     provider_priority: list[str] = field(default_factory=list)
+    # Ordered model preference per capability (e.g. {"vision": ["gemini-3.5-flash-lite", ...]}).
+    capability_models: dict[str, list[str]] = field(default_factory=dict)
     cross_provider_fallback: bool = True
     # Per-request attempt budget across the key pool.
     max_retries: int = 6
@@ -89,6 +91,11 @@ class Settings:
             max_keepalive=gw.get("max_keepalive", cls.max_keepalive),
             max_json_body_bytes=gw.get("max_json_body_bytes", cls.max_json_body_bytes),
             provider_priority=routing.get("priority", []),
+            capability_models={
+                str(k).lower(): list(v)
+                for k, v in routing.get("capability_models", {}).items()
+                if isinstance(v, list)
+            },
             cross_provider_fallback=routing.get("cross_provider_fallback", True),
             max_retries=routing.get("max_retries", cls.max_retries),
             default_cooldown=routing.get("default_cooldown", cls.default_cooldown),
@@ -120,6 +127,7 @@ class Settings:
         data.setdefault("gateway", {})["max_keepalive"] = self.max_keepalive
         data.setdefault("gateway", {})["max_json_body_bytes"] = self.max_json_body_bytes
         data.setdefault("routing", {})["priority"] = self.provider_priority
+        data.setdefault("routing", {})["capability_models"] = self.capability_models
         data.setdefault("routing", {})["cross_provider_fallback"] = self.cross_provider_fallback
         data.setdefault("routing", {})["max_retries"] = self.max_retries
         data.setdefault("routing", {})["default_cooldown"] = self.default_cooldown

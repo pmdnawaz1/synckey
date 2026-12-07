@@ -256,3 +256,104 @@ def test_transcription_duration_from_response_and_file(ctx):
     assert all(row["total_tokens"] == 0 for row in rows)
     with TestClient(app) as client:
         assert client.get("/v1/usage", headers=AUTH).json()["audio_seconds"] == 2.75
+
+
+@respx.mock
+def test_audio_translation_routing_and_capability_rejection(ctx):
+    _add(ctx, n=1)
+    ctx.db.add_key("openai", "oai", ctx.box.seal("openai-secret"))
+    groq_tr = respx.post("https://api.groq.com/openai/v1/audio/translations").mock(
+        return_value=httpx.Response(200, json={"text": "translated", "duration": 3.5})
+    )
+    oai_tr = respx.post("https://api.openai.com/v1/audio/translations").mock(
+        return_value=httpx.Response(200, json={"text": "openai translated"})
+    )
+    with TestClient(create_app(ctx)) as client:
+        r1 = client.post(
+            "/v1/audio/translations", headers=AUTH,
+            data={"model": "whisper-large-v3"},
+            files={"file": ("a.wav", AUDIO, "audio/wav")},
+        )
+        r2 = client.post(
+            "/v1/audio/translations", headers=AUTH,
+            data={"model": "whisper-1"},
+            files={"file": ("a.wav", AUDIO, "audio/wav")},
+        )
+        # whisper-large-v3-turbo supports transcription, NOT translation
+        r3 = client.post(
+            "/v1/audio/translations", headers=AUTH,
+            data={"model": "whisper-large-v3-turbo"},
+            files={"file": ("a.wav", AUDIO, "audio/wav")},
+        )
+        r4 = client.post(
+            "/v1/audio/translations", headers=AUTH,
+            data={"model": "groq/whisper-large-v3-turbo"},
+            files={"file": ("a.wav", AUDIO, "audio/wav")},
+        )
+    assert r1.status_code == 200 and r1.json()["text"] == "translated"
+    assert r2.status_code == 200 and r2.json()["text"] == "openai translated"
+    assert groq_tr.call_count == 1 and oai_tr.call_count == 1
+    assert r3.status_code == 404
+    assert r4.status_code == 400
+    rows = ctx.db.recent_usage()
+    assert rows[1]["capability"] == "translation"
+    assert rows[1]["audio_seconds"] == 3.5
+
+
+@respx.mock
+def test_audio_speech_streams_binary_and_fails_over(ctx):
+    ctx.db.add_key("openai", "k1", ctx.box.seal("s1"))
+    ctx.db.add_key("openai", "k2", ctx.box.seal("s2"))
+    route = respx.post("https://api.openai.com/v1/audio/speech").mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "10"}, json={"error": "rate limit"}),
+            httpx.Response(
+                200,
+                content=b"ID3fake-mp3-bytes",
+                headers={"Content-Type": "audio/mpeg", "Content-Disposition": "attachment; filename=speech.mp3"},
+            ),
+        ]
+    )
+    with TestClient(create_app(ctx)) as client:
+        r = client.post(
+            "/v1/audio/speech",
+            headers=AUTH,
+            json={"model": "tts-1", "input": "Hello world!", "voice": "alloy"},
+        )
+        bad = client.post("/v1/audio/speech", headers=AUTH, json={"model": "tts-1", "input": ""})
+        unknown = client.post("/v1/audio/speech", headers=AUTH, json={"model": "gpt-4o", "input": "hi"})
+    assert r.status_code == 200
+    assert r.content == b"ID3fake-mp3-bytes"
+    assert r.headers["content-type"] == "audio/mpeg"
+    assert r.headers["content-disposition"] == "attachment; filename=speech.mp3"
+    assert route.call_count == 2
+    assert bad.status_code == 400
+    assert unknown.status_code == 404
+    rows = ctx.db.recent_usage()
+    assert rows[0]["capability"] == "speech"
+    assert rows[0]["characters"] == 12
+
+
+@respx.mock
+def test_audio_speech_mid_stream_failure_records_error(ctx):
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"ID3partial"
+            raise httpx.ReadError("connection reset")
+
+    ctx.db.add_key("openai", "k1", ctx.box.seal("s1"))
+    respx.post("https://api.openai.com/v1/audio/speech").mock(
+        return_value=httpx.Response(200, stream=BrokenStream(), headers={"Content-Type": "audio/mpeg"})
+    )
+    with TestClient(create_app(ctx), raise_server_exceptions=False) as client:
+        r = client.post(
+            "/v1/audio/speech",
+            headers=AUTH,
+            json={"model": "tts-1", "input": "Hello world!"},
+        )
+    assert r.status_code in (200, 500)
+    rows = ctx.db.recent_usage()
+    assert rows[0]["capability"] == "speech"
+    assert rows[0]["status_code"] == 502
+    assert rows[0]["characters"] == 0
+    assert rows[0]["error"] == "Upstream stream interrupted."
