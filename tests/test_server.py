@@ -345,8 +345,8 @@ def test_tpm_limit_enforced(ctx):
             headers=AUTH,
             json={"model": "groq/llama-3.3-70b-versatile", "messages": []},
         )
-    assert r.status_code == 202
-    assert ctx.db.count_deferred("queued") == 1
+    assert r.status_code == 413
+    assert ctx.db.count_deferred("queued") == 0
 
 
 @respx.mock

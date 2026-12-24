@@ -1,6 +1,6 @@
 """Deferred request queue helpers.
 
-When every key for a request is cooling, the gateway can't serve it now. Instead
+When an opted-in request has no ready key, the gateway can't serve it now. Instead
 of a 503, it persists the request, hands back an id + ETA, and a background worker
 replays it through the normal keypool once capacity frees. The result is stored
 and served on a later GET, then purged `deferred_ttl` seconds after completion.
@@ -29,7 +29,7 @@ def estimate_eta(ctx, providers: list[str]) -> float:
     """
     waits: list[float] = []
     for pid in providers:
-        for cand in ctx.pool.candidates(pid):
+        for cand in ctx.pool.candidates(pid, advance=False):
             if cand.ready:
                 return 0.0  # something can already go (rare at defer time)
             if cand.cooling and cand.cooldown_remaining > 0:

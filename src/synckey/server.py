@@ -5,6 +5,7 @@ Endpoints:
     POST /v1/embeddings
     POST /v1/completions
     GET  /v1/models             aggregated across configured providers
+    GET  /v1/status             live key health and recent traffic
     GET  /v1/usage              live token totals
     GET  /v1/events             recent routing events
     GET  /healthz
@@ -18,6 +19,7 @@ models if needed).
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import json
 import math
 import time
@@ -25,6 +27,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from itertools import islice
 from typing import AsyncIterator, Iterator
+from urllib.parse import quote
 
 import httpx
 import orjson
@@ -112,7 +115,7 @@ def build_tier_alt_attempts(
         prov = ctx.providers.get(alt_pid)
         if not prov:
             continue
-        cands = [c for c in ctx.pool.candidates(alt_pid, estimated_tokens) if not c.cooling]
+        cands = [c for c in ctx.pool.candidates(alt_pid, estimated_tokens) if c.ready]
         if not cands:
             continue
         ctx.db.record_event(
@@ -129,16 +132,12 @@ def build_tier_alt_attempts(
     return []
 
 
-def _record_routing_chain(ctx: Context, resolution: Resolution, attempt: "Attempt", model: str) -> None:
-    """Record the routing chain for TUI view 4."""
+def _record_routing_chain(ctx: Context, attempts: list[Attempt], attempt: Attempt, model: str) -> None:
     chain_parts = []
-    for pid in resolution.providers:
-        prov = ctx.providers.get(pid)
-        if not prov:
-            continue
-        for cand in ctx.pool.candidates(pid):
-            state = "ready" if cand.ready and not cand.cooling else ("cooling" if cand.cooling else "throttled")
-            chain_parts.append(f"{pid}/key#{cand.key_id}({state})")
+    for planned in attempts:
+        cand = planned.candidate
+        state = "cooling" if cand.cooling else ("ready" if cand.ready else "throttled")
+        chain_parts.append(f"{planned.provider_id}/key#{cand.key_id}({state})")
     chain_str = " > ".join(chain_parts)
     ctx.db.record_routing_chain(
         model=model,
@@ -172,7 +171,7 @@ def err(message: str, etype: str, status: int, *, retry_after: int | None = None
 
 
 def cooling_error(retry_after: int) -> JSONResponse:
-    return err("All eligible keys are cooling down.", "rate_limit_error", 429, retry_after=retry_after)
+    return err("All eligible keys are temporarily rate-limited.", "rate_limit_error", 429, retry_after=retry_after)
 
 
 @asynccontextmanager
@@ -242,6 +241,27 @@ def create_app(ctx: Context | None = None) -> FastAPI:
             if (pid, model) not in ctx.router.unavailable
         ]
         return Response(content=orjson.dumps({"object": "list", "data": data}), media_type="application/json")
+
+    @app.get("/v1/status")
+    async def status(request: Request):
+        if not authorized(ctx, request):
+            return unauthorized()
+        stats = ctx.db.key_stats()
+        keys = []
+        for key in ctx.db.list_keys(enabled_only=True):
+            state = ctx.states.get(key.id)
+            health = Health.LIVE if state.is_available() else state.health
+            keys.append({
+                "id": key.id, "provider": key.provider, "health": health.name,
+                "cooldown": state.cooldown_remaining(), "rpm": ctx.pool.rpm(key.id),
+                **stats.get(key.id, {}),
+            })
+        fields = ("ts", "provider", "model", "status_code", "total_tokens", "latency_ms")
+        return {
+            "sampled_at": time.time(), "keys": keys, "default": ctx.prefs.global_default(),
+            "recent": [{k: row[k] for k in fields} for row in ctx.db.recent_usage(6)],
+            "chains": [dict(row) for row in ctx.db.recent_routing_chains(15)],
+        }
 
     @app.get("/v1/usage")
     async def usage_summary(request: Request):
@@ -389,15 +409,30 @@ async def forward(
     client: httpx.AsyncClient = request.app.state.client
     writer: UsageWriter = request.app.state.writer
 
+    preferences = {item.split(";")[0].strip().lower()
+                   for item in request.headers.get("prefer", "").split(",")}
+    opted_in = (request.headers.get("x-synckey-defer", "").strip().lower() == "true"
+                or "respond-async" in preferences)
     result = await run_request(
         ctx, client, writer, path, body, resolution, allow_stream,
-        defer_when_no_capacity=ctx.settings.deferred_enabled,
+        defer_when_no_capacity=ctx.settings.deferred_enabled and opted_in and not body.get("stream"),
+        request=request,
     )
     if result is not None:
         return result
 
     # No key has spare capacity and deferral is on: queue it, hand back a poll id.
     return defer_request(ctx, path, body, model, provider_hint, floor, resolution)
+
+
+def capacity_delay(ctx: Context, attempts: list[Attempt], estimated: int) -> float | None:
+    waits = []
+    for attempt in attempts:
+        state = ctx.states.get(attempt.key_id)
+        if state.health != Health.DEAD:
+            waits.append(max(state.cooldown_remaining(),
+                             attempt.candidate.bucket.seconds_to_capacity(estimated)))
+    return min(waits, default=None)
 
 
 async def run_request(
@@ -408,7 +443,8 @@ async def run_request(
     body: dict,
     resolution: Resolution,
     allow_stream: bool,
-    defer_when_no_capacity: bool = True,
+    defer_when_no_capacity: bool = False,
+    request: Request | None = None,
 ) -> Response | None:
     """Run a resolved request through the key pool.
 
@@ -465,19 +501,40 @@ async def run_request(
             "no_available_keys",
             503,
         )
-    if defer_when_no_capacity and not any(a.candidate.ready for a in attempts):
-        # No key is ready: all are cooling (429'd) and/or locally bucket-throttled.
-        return None  # caller defers rather than firing into a likely 429
-
-    retry_after = cooling_retry_after(ctx, attempts)
-    if retry_after is not None:
-        return cooling_error(retry_after)
+    deadline = time.monotonic() + ctx.settings.capacity_wait
+    while True:
+        delay = capacity_delay(ctx, attempts, estimated)
+        if delay is None:
+            return err("No usable keys remain.", "no_available_keys", 503)
+        if delay == 0:
+            break
+        if not math.isfinite(delay):
+            return err("Request exceeds every eligible key's TPM limit.", "request_too_large", 413)
+        if defer_when_no_capacity:
+            return None
+        if delay > deadline - time.monotonic():
+            return cooling_error(math.ceil(delay))
+        if request is not None and await request.is_disconnected():
+            return Response(status_code=499)
+        await asyncio.sleep(min(delay, 0.5))
+        if request is not None and await request.is_disconnected():
+            return Response(status_code=499)
 
     last_err = "unknown"
     last_status = 502
     err_state = [last_err, last_status]
     count = 0
-    for count, attempt in enumerate(available_attempts(ctx, attempts), start=1):
+    skipped = set()
+    for attempt in attempts:
+        if count >= ctx.settings.max_retries + 1:
+            break
+        if attempt.provider_id in skipped or not ctx.states.get(attempt.key_id).is_available():
+            continue
+        if not attempt.candidate.bucket.can_send(estimated):
+            continue
+        count += 1
+        payload = deepcopy(body)
+        attempt.provider.sanitize_messages(payload)
         url = attempt.provider.base_url.rstrip("/") + path
         headers = {
             "Content-Type": "application/json",
@@ -489,16 +546,17 @@ async def run_request(
 
         if stream:
             result = await try_stream(
-                ctx, writer, client, url, headers, params, body, attempt, resolution, started, err_state
+                ctx, writer, client, url, headers, params, payload, attempt, resolution, started, err_state, attempts
             )
             last_err, last_status = err_state
+            if last_status in (403, 404):
+                skipped.add(attempt.provider_id)
             if result is not None:
                 return result
             continue
 
-        attempt.provider.sanitize_messages(body)
         try:
-            resp = await client.post(url, json=body, headers=headers, params=params)
+            resp = await client.post(url, json=payload, headers=headers, params=params)
         except httpx.HTTPError as exc:
             ctx.pool.on_failure(attempt.key_id)
             last_err, last_status = str(exc)[:200], 502
@@ -521,12 +579,15 @@ async def run_request(
                 latency_ms=latency,
                 tier=resolution.tier,
             )
-            _record_routing_chain(ctx, resolution, attempt, body["model"])
-            return Response(content=resp.content, media_type="application/json")
+            _record_routing_chain(ctx, attempts, attempt, body["model"])
+            return Response(content=resp.content, media_type="application/json",
+                            headers={"X-Synckey-Model": quote(body["model"], safe="/:@+")})
 
         retriable, last_err, last_status = classify_failure(
             ctx, writer, attempt, resp, resolution, body["model"], latency
         )
+        if last_status in (403, 404):
+            skipped.add(attempt.provider_id)
         if not retriable:
             return Response(content=resp.content, media_type="application/json", status_code=resp.status_code)
 
@@ -556,7 +617,7 @@ def defer_request(
     retry_after = max(1, math.ceil(eta_seconds))
     if ctx.db.count_deferred("queued") >= ctx.settings.deferred_max_queue:
         return err(
-            "Deferred queue is full; try again shortly.", "queue_full", 503,
+            "Deferred queue is full; try again shortly.", "queue_full", 429,
             retry_after=retry_after,
         )
 
@@ -627,7 +688,10 @@ async def _run_deferred_job(ctx: Context, client, writer, row) -> None:
 
     ctx.db.set_deferred_running(rid)
     try:
-        resp = await run_request(ctx, client, writer, row["path"], body, resolution, allow_stream=False)
+        resp = await run_request(
+            ctx, client, writer, row["path"], body, resolution,
+            allow_stream=False, defer_when_no_capacity=True,
+        )
     except Exception:
         ctx.db.requeue_deferred(rid, time.time() + estimate_eta(ctx, resolution.providers))
         return
@@ -686,7 +750,7 @@ def classify_failure(
         )
         return True, text, 429
 
-    if resp.status_code in (401, 403):
+    if resp.status_code == 401:
         reason = f"HTTP {resp.status_code} from {attempt.provider_id}: key likely expired or invalid"
         ctx.pool.on_dead(attempt.key_id, reason)
         ctx.db.record_event(
@@ -707,6 +771,9 @@ def classify_failure(
         # out of /v1/models so clients don't register a dead model.
         ctx.router.mark_unavailable(attempt.provider_id, model)
 
+    if resp.status_code == 403 or (resp.status_code == 404 and mark_model_unavailable):
+        return True, text, resp.status_code
+
     # 4xx other than 401/403/429: the request itself is wrong; don't burn more keys.
     return False, text, resp.status_code
 
@@ -723,12 +790,13 @@ async def try_stream(
     resolution: Resolution,
     started: float,
     err_state: list,
+    attempts: list[Attempt],
 ) -> Response | None:
-    attempt.provider.sanitize_messages(body)
     req = client.build_request("POST", url, json=body, headers=headers, params=params)
     try:
         resp = await client.send(req, stream=True)
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        err_state[:] = [str(exc)[:200], 502]
         ctx.pool.on_failure(attempt.key_id)
         return None
 
@@ -746,15 +814,37 @@ async def try_stream(
             return Response(content=content, media_type="application/json", status_code=status_code)
         return None
 
-    ctx.pool.on_success(attempt.key_id)
-    _record_routing_chain(ctx, resolution, attempt, body["model"])
+    # Read before committing downstream headers so an empty or broken
+    # upstream can still fail over without replaying a partial response.
+    lines = resp.aiter_lines()
+    try:
+        first = await anext(lines)
+    except asyncio.CancelledError:
+        await resp.aclose()
+        raise
+    except (StopAsyncIteration, httpx.HTTPError):
+        await resp.aclose()
+        ctx.pool.on_failure(attempt.key_id)
+        err_state[:] = ["Stream failed before first line", 502]
+        writer.record(provider=attempt.provider_id, model=body["model"], key_id=attempt.key_id,
+                      status_code=502, latency_ms=int((time.perf_counter() - started) * 1000),
+                      error=err_state[0], stream=True, tier=resolution.tier)
+        return None
+
+    async def all_lines():
+        yield first
+        async for line in lines:
+            yield line
 
     async def stream_body() -> AsyncIterator[bytes]:
         prompt = completion = total = 0
+        status, error = 499, "Client disconnected"
+        done = False
         try:
-            async for line in resp.aiter_lines():
-                if line.startswith("data: "):
-                    chunk = line[6:].strip()
+            async for line in all_lines():
+                if line.startswith("data:"):
+                    chunk = line[5:].strip()
+                    done |= chunk == "[DONE]"
                     if chunk and chunk != "[DONE]":
                         try:
                             u = orjson.loads(chunk).get("usage")
@@ -765,8 +855,19 @@ async def try_stream(
                         except Exception:
                             pass
                 yield (line + "\n").encode()
+                if done and not line:
+                    break
+            if done:
+                status, error = 200, None
+                ctx.pool.on_success(attempt.key_id)
+                _record_routing_chain(ctx, attempts, attempt, body["model"])
+            else:
+                status, error = 502, "Upstream stream ended before [DONE]"
+                ctx.pool.on_failure(attempt.key_id)
+        except httpx.HTTPError:
+            status, error = 502, "Upstream stream interrupted"
+            ctx.pool.on_failure(attempt.key_id)
         finally:
-            await resp.aclose()
             writer.record(
                 provider=attempt.provider_id,
                 model=body["model"],
@@ -775,10 +876,19 @@ async def try_stream(
                 completion_tokens=completion,
                 total_tokens=total,
                 cost_usd=cost_usd(body["model"], prompt, completion),
-                status_code=200,
+                status_code=status, error=error,
                 latency_ms=int((time.perf_counter() - started) * 1000),
                 stream=True,
                 tier=resolution.tier,
             )
 
-    return StreamingResponse(stream_body(), media_type="text/event-stream")
+            await resp.aclose()
+
+        if status == 502:
+            # HTTP headers have already been sent. Surface the failure to SSE
+            # clients without fabricating a successful [DONE] or replaying text.
+            detail = {"error": {"type": "upstream_stream_error", "message": error}}
+            yield b"\n\ndata: " + orjson.dumps(detail) + b"\n\n"
+
+    return StreamingResponse(stream_body(), media_type="text/event-stream",
+                             headers={"X-Synckey-Model": quote(body["model"], safe="/:@+")})

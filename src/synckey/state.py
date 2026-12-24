@@ -6,7 +6,7 @@ which keys are cooling or dead.
 
 Health transitions:
     LIVE    -> COOLING  on 429 (auto-recovers after cooldown_until)
-    LIVE    -> DEAD     on 401/403 or explicit quota exhaustion
+    LIVE    -> DEAD     on 401 or explicit quota exhaustion
     COOLING -> LIVE     automatically when cooldown_until passes (no write needed)
     DEAD    -> LIVE     only via `synckey key enable` (user action)
 """

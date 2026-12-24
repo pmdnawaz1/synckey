@@ -82,7 +82,7 @@ def test_emission_single_sample_is_not_inflated():
 def test_emission_rate_over_span():
     b = Bucket()
     now = time.time()
-    b._window = [now - 30, now - 10]
+    b._window.extend([now - 30, now - 10])
     assert b.emission_rpm() == pytest.approx(60.0 / 30.0)
 
 

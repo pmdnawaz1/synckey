@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from synckey.server import _run_deferred_job, create_app
 
 AUTH = {"Authorization": "Bearer sk-synckey-test"}
+ASYNC = {**AUTH, "X-Synckey-Defer": "true"}
 GROQ_CHAT = "https://api.groq.com/openai/v1/chat/completions"
 MODEL = "groq/llama-3.3-70b-versatile"
 
@@ -28,7 +29,7 @@ def test_all_cooling_returns_202_and_queues(ctx):
     ids = _add(ctx, n=1)
     _cool_all(ctx, ids)
     with TestClient(create_app(ctx)) as client:
-        r = client.post("/v1/chat/completions", headers=AUTH, json={"model": MODEL, "messages": []})
+        r = client.post("/v1/chat/completions", headers=ASYNC, json={"model": MODEL, "messages": []})
     assert r.status_code == 202
     body = r.json()
     assert body["status"] == "queued"
@@ -46,19 +47,20 @@ def test_all_locally_throttled_defers(ctx):
     from synckey.state import Health
     assert ctx.states.get(kid).health == Health.LIVE
     with TestClient(create_app(ctx)) as client:
-        r = client.post("/v1/chat/completions", headers=AUTH, json={"model": MODEL, "messages": []})
+        r = client.post("/v1/chat/completions", headers=ASYNC, json={"model": MODEL, "messages": []})
     assert r.status_code == 202
     assert ctx.db.count_deferred("queued") == 1
 
 
 def test_deferred_disabled_does_not_queue(ctx):
     first, second = _add(ctx, n=2)
-    ctx.pool.on_rate_limit(first, retry_after=120)
-    ctx.pool.on_rate_limit(second, retry_after=15)
+    ctx.states.set_cooling(first, time.time() + 120)
+    ctx.states.set_cooling(second, time.time() + 15)
+    ctx.settings.capacity_wait = 0
     ctx.settings.deferred_enabled = False
     ctx.settings.max_retries = 0
     with TestClient(create_app(ctx)) as client:
-        r = client.post("/v1/chat/completions", headers=AUTH, json={"model": MODEL, "messages": []})
+        r = client.post("/v1/chat/completions", headers=ASYNC, json={"model": MODEL, "messages": []})
     assert r.status_code == 429
     assert 1 <= int(r.headers["Retry-After"]) <= 15
     assert ctx.db.count_deferred() == 0
@@ -75,7 +77,7 @@ def test_get_pending_returns_202(ctx):
     _cool_all(ctx, ids)
     with TestClient(create_app(ctx)) as client:
         rid = client.post(
-            "/v1/chat/completions", headers=AUTH, json={"model": MODEL, "messages": []}
+            "/v1/chat/completions", headers=ASYNC, json={"model": MODEL, "messages": []}
         ).json()["id"]
         r = client.get(f"/v1/requests/{rid}", headers=AUTH)
     assert r.status_code == 202
@@ -95,7 +97,7 @@ def test_worker_runs_job_and_get_serves_response(ctx):
     # Queue a job via the API.
     with TestClient(create_app(ctx)) as client:
         rid = client.post(
-            "/v1/chat/completions", headers=AUTH, json={"model": MODEL, "messages": []}
+            "/v1/chat/completions", headers=ASYNC, json={"model": MODEL, "messages": []}
         ).json()["id"]
 
         # Keys fully recover: clear the cooldown and reset the drained bucket.
@@ -150,7 +152,7 @@ def test_worker_stores_upstream_error_as_error(ctx):
     _cool_all(ctx, ids)
     with TestClient(create_app(ctx)) as client:
         rid = client.post(
-            "/v1/chat/completions", headers=AUTH, json={"model": MODEL, "messages": []}
+            "/v1/chat/completions", headers=ASYNC, json={"model": MODEL, "messages": []}
         ).json()["id"]
 
         ctx.states.set_live(ids[0])
@@ -183,7 +185,7 @@ def test_worker_exception_requeues_job(ctx, monkeypatch):
     _cool_all(ctx, ids)
     with TestClient(create_app(ctx)) as client:
         rid = client.post(
-            "/v1/chat/completions", headers=AUTH, json={"model": MODEL, "messages": []}
+            "/v1/chat/completions", headers=ASYNC, json={"model": MODEL, "messages": []}
         ).json()["id"]
 
     async def _boom(*a, **k):

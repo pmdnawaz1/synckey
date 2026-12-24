@@ -22,6 +22,7 @@ Users can also declare RPM/TPM per key in config to skip the discovery phase.
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import dataclass, field
 
 
@@ -37,7 +38,7 @@ class Bucket:
     _tok_tokens: float = field(default=0.0, init=False, repr=False)
     _last_refill: float = field(default_factory=time.monotonic, init=False, repr=False)
     # Rolling request count in the last 60s for emission-rate tracking.
-    _window: list[float] = field(default_factory=list, init=False, repr=False)
+    _window: deque[float] = field(default_factory=deque, init=False, repr=False)
     _consecutive_ok: int = field(default=0, init=False, repr=False)
     _ceiling: float | None = field(default=None, init=False, repr=False)
     _declared: tuple[float | None, float | None] = field(default=(None, None), init=False, repr=False)
@@ -54,16 +55,20 @@ class Bucket:
             return
         self._last_refill = now
         if self.rpm_cap is not None:
-            self._req_tokens = min(self.rpm_cap, self._req_tokens + elapsed * self.rpm_cap / 60.0)
+            self._req_tokens = min(max(1.0, self.rpm_cap), self._req_tokens + elapsed * self.rpm_cap / 60.0)
         if self.tpm_cap is not None:
             self._tok_tokens = min(self.tpm_cap, self._tok_tokens + elapsed * self.tpm_cap / 60.0)
+
+    def requests_last_minute(self) -> int:
+        cutoff = time.time() - 60
+        while self._window and self._window[0] <= cutoff:
+            self._window.popleft()
+        return len(self._window)
 
     def emission_rpm(self) -> float:
         """Estimate actual current emission rate (requests per minute)."""
         now = time.time()
-        cutoff = now - 60.0
-        self._window = [t for t in self._window if t > cutoff]
-        n = len(self._window)
+        n = self.requests_last_minute()
         if n <= 1:
             return float(n)
         span = now - self._window[0]
@@ -80,9 +85,8 @@ class Bucket:
         return True
 
     def consume(self, estimated_tokens: int = 0) -> None:
+        self.requests_last_minute()
         self._window.append(time.time())
-        if len(self._window) > 500:
-            self._window = self._window[-500:]
         self._req_tokens = max(0.0, self._req_tokens - 1.0)
         if self.tpm_cap is not None and estimated_tokens:
             self._tok_tokens = max(0.0, self._tok_tokens - estimated_tokens)
@@ -115,15 +119,17 @@ class Bucket:
         # Drain the bucket so we don't immediately send more.
         self._req_tokens = 0.0
 
-    def seconds_to_capacity(self) -> float:
-        """Estimate seconds until at least one request token refills (0 if ready now)."""
+    def seconds_to_capacity(self, estimated_tokens: int = 0) -> float:
+        """Time until both request and token budgets can fit this request."""
         self._refill()
-        if self.rpm_cap is None or self._req_tokens >= 1.0:
-            return 0.0
-        rate = self.rpm_cap / 60.0  # tokens per second
-        if rate <= 0:
-            return 0.0
-        return (1.0 - self._req_tokens) / rate
+        wait = 0.0
+        if self.rpm_cap and self._req_tokens < 1:
+            wait = (1 - self._req_tokens) * 60 / self.rpm_cap
+        if self.tpm_cap and estimated_tokens > self._tok_tokens:
+            if estimated_tokens > self.tpm_cap:
+                return float("inf")
+            wait = max(wait, (estimated_tokens - self._tok_tokens) * 60 / self.tpm_cap)
+        return wait
 
 
 class BucketRegistry:
