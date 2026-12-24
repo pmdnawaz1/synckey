@@ -294,7 +294,7 @@ def models(
         color = {"frontier": "red", "high": "magenta", "mid": "yellow", "low": "dim"}.get(tier_name, "")
         table.add_row(model, pid, f"[{color}]{tier_name}[/]" if color else tier_name)
     console.print(table)
-    console.print(f"[dim]Index age: {int(ctx.router.index_age())}s. Use --refresh to update.[/]")
+    console.print(f"[dim]Index age: {ctx.router.index_age():.0f}s. Use --refresh to update.[/]")
     ctx.close()
 
 

@@ -425,6 +425,18 @@ modes reject worker counts other than one.
 
 ---
 
+## Live routing updates
+
+The gateway checks defaults, aliases, routing preferences, tier overrides and
+prices every two seconds. Restart after changing gateway, queue or provider
+configuration. If a reload fails, the last working settings stay active.
+
+The gateway refreshes models every 45 minutes and when the enabled key list
+changes. Run `synckey models --refresh` for a manual update. A failed or empty
+provider response keeps that provider’s previous models. Check `synckey dash`
+or the authenticated `/v1/status` fields `index_age_seconds`, `model_refresh_errors`
+and `settings_error` for freshness and failures.
+
 ## Smart Routing
 
 synckey doesn't just blindly forward requests. It intelligently manages the entire lifecycle:

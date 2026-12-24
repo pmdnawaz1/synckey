@@ -93,6 +93,13 @@ def run(client, interval):
         n_live, n_cool, n_dead = (health.count(h.name) for h in Health)
         default = data["default"] or "(none)"
         state = "[yellow]PAUSED[/]" if paused else "[green]live[/]"
+        age = data["index_age_seconds"]
+        freshness = f"{age // 60}m" if age is not None else "pending"
+        state += f" · models {freshness}"
+        if data["settings_error"]:
+            state += " · [red]settings error[/]"
+        if data["model_refresh_errors"]:
+            state += " · [yellow]model refresh failed[/]"
         if failure:
             state = f"[red]STALE · {failure}[/]"
         return Panel(

@@ -118,15 +118,19 @@ _price_overrides: dict[str, tuple[float, float]] = {}
 
 def load_overrides(tiers: dict[str, str], prices: dict[str, list]) -> None:
     """Load user-defined tier and price overrides from config."""
-    _tier_overrides.clear()
-    _price_overrides.clear()
+    next_tiers = {}
+    next_prices = {}
     for model, tier_name in tiers.items():
         t = TIER_BY_NAME.get(tier_name.lower())
         if t is not None:
-            _tier_overrides[model.lower()] = t
+            next_tiers[model.lower()] = t
     for model, pair in prices.items():
         if len(pair) == 2:
-            _price_overrides[model.lower()] = (float(pair[0]), float(pair[1]))
+            next_prices[model.lower()] = (float(pair[0]), float(pair[1]))
+    _tier_overrides.clear()
+    _tier_overrides.update(next_tiers)
+    _price_overrides.clear()
+    _price_overrides.update(next_prices)
 
 
 def model_tier(model: str) -> int | None:
