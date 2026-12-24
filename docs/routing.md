@@ -35,3 +35,32 @@ A qualified model such as `groq/llama-3.3-70b-versatile` can select a provider. 
 By default, the fallback floor is the requested model's tier. If you send `X-Quality-Floor: mid` for a `high` model, fallback can consider `high` and `mid` alternatives. The header filters substitutions. It does not reject a directly requested model whose tier is below the header value. Set `routing.tier_fallback = false` when your workload needs the same model throughout, such as when comparing embeddings.
 
 When eligible keys exist but have no immediate capacity, the gateway can [defer a JSON request](deferred-requests.md). When there are no usable keys for the route, it returns HTTP 503.
+
+## Provider selection and pricing
+
+Under `[routing]`, set `strategy` to `priority` (the default), `latency`,
+`reliability` or `cost`. Latency and reliability use mean response time and error
+rate over the latest 1,000 recorded attempts. Cost compares the sum of input and
+output rates. Ties preserve provider order. Ready keys take precedence.
+
+```toml
+[routing]
+strategy = "reliability"
+
+[tiers]
+live_prices = true
+price_tiers = false
+prices = { "groq/example-model" = [0.25, 1.00] }
+```
+
+Live pricing is off by default. When enabled, the gateway downloads the
+[OpenRouter model catalog](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties)
+daily without sending prompts or keys. It caches exact model IDs and retains
+the last valid catalog on failure. Prices are estimates in USD per million
+tokens. A provider-specific price can be set as `provider/model`. Explicit
+overrides take precedence. Restart after changing catalog options.
+
+Enable `price_tiers` with `live_prices` to infer tiers from catalog output
+prices. The low, mid, high and frontier bands start at $0, $1, $4 and $15 per
+million output tokens. Cost is only a proxy for quality. Set explicit tier
+overrides for models with strict quality requirements.

@@ -15,7 +15,9 @@ synckey setup
 
 During setup, save the unified key shown by synckey, add a provider credential, and enter a chat model you can access when asked for the global default. You can also install with `pipx install synckey` if you use pipx.
 
-The unified key belongs in your app. The provider key belongs in synckey. If you skip setting a default, enter the exact model ID in each request or run `synckey config set-default MODEL_ID` later.
+Keep the unified setup key for administration. Run `synckey clients create quickstart` and save the application key when printed. The upstream credential stays in synckey.
+
+If you skip setting a default, enter the exact model ID in each request or run `synckey config set-default MODEL_ID` later.
 
 ## Start and check the gateway
 
@@ -33,7 +35,7 @@ A response with `"status":"ok"` confirms that the gateway is listening. It also 
 
 ## Send a chat request
 
-Store your unified key in an environment variable called `SYNCKEY_API_KEY` for these examples. In Bash, you can enter it without echoing it or putting it in shell history.
+Store the quickstart application key in an environment variable called `SYNCKEY_API_KEY` for these examples. In Bash, you can enter it without echoing it or putting it in shell history.
 
 ```bash
 read -rs -p 'synckey key: ' SYNCKEY_API_KEY

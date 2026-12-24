@@ -38,6 +38,18 @@ Run `synckey --help` to list commands and `synckey COMMAND --help` for command-s
 | `synckey tier unset MODEL` | Remove the stored override. |
 | `synckey tier list` | Show tier overrides. |
 
+## Application access and diagnostics
+
+| Command | Purpose |
+| --- | --- |
+| `synckey clients create NAME --daily 5 --monthly 40` | Issue an app key with estimated USD limits. Add `--batch` for batches. |
+| `synckey clients list` | Inspect registered clients. |
+| `synckey clients revoke NAME` | Disable an app key. |
+| `synckey config validate` | Check settings before restarting. |
+| `synckey doctor` | Check local state and gateway health. |
+| `synckey explain MODEL` | Preview routes without sending a prompt. |
+| `synckey keys --limits ID --rpm 60 --tpm 100000` | Set request and token caps. |
+
 ## Monitoring
 
 | Command | Purpose |

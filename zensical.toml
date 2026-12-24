@@ -10,6 +10,7 @@ nav = [
   { "Overview" = "index.md" },
   { "Quickstart" = "quickstart.md" },
   { "Queued responses" = "deferred-requests.md" },
+  { "Batch jobs" = "batches.md" },
   { "Connect" = [
     { "SDKs and clients" = "clients.md" },
     { "Providers and keys" = "providers.md" },

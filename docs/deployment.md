@@ -33,6 +33,13 @@ Restrict direct access to the gateway. `/healthz` requires no key and exposes pr
 
 Use `synckey dash` for an interactive view, `synckey events` for recent rate limits and routing changes, and `synckey usage --spend` for estimated token costs. Compare estimates with your provider invoice for billing.
 
-Run one gateway worker per state directory. In v0.2.8, live key limits and queue ownership are process-local and `serve` rejects worker counts above one. Check `GET /v1/status` with your unified key to inspect the running gateway.
+Run `synckey serve --foreground --workers 2` for two workers on one host. Use a single deployment with a shared local SQLite database. Workers coordinate reservations, key health and job claims. A crash after upstream success but before saving the result can cause a repeat operation.
 
 For long-lived installations set `gateway.history_days` to limit usage and event history. [Queue retention](configuration.md#deferred-request-defaults) is separate. Check `synckey deferred list` for pending work before taking the gateway offline.
+
+## Dashboard controls
+
+Press **5** for queued and batch jobs or **6** for provider health, latency
+and errors. In the keys and queue views use **j/k** to select a row.
+Use **e/d** to enable or disable keys, **c** to cancel a queued job or **t**
+to retry a failed job. Confirm with **y**. Other keys dismiss the confirmation.

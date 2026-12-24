@@ -71,3 +71,35 @@ max_queue_age = 86400.0
 ```
 
 `ttl` controls retention of finished responses, `poll` controls the worker's scan interval, and `max_queue_age` limits how long jobs may wait. All three use seconds. `max_queue` is the number of waiting requests admitted to the queue. See [Deferred requests](deferred-requests.md) for the client flow.
+
+## Application keys and spending
+
+Keep the setup key for administration. Issue a separate credential for each app.
+The create command prints the secret once. SyncKey stores only its hash.
+
+```bash
+synckey clients create editor --daily 5 --monthly 40
+synckey clients create labeler --batch
+synckey clients list
+synckey clients revoke editor
+```
+
+Application keys can call inference, list models and retrieve their own jobs
+and traces. Add `--batch` to submit and poll batches. The setup key can access
+all jobs, metrics, dashboard data and administrative actions.
+
+Set provider budgets in `config.toml` and restart the gateway.
+
+```toml
+[budgets.groq]
+daily = 10
+monthly = 100
+```
+
+**Budget behavior** — SyncKey checks reported USD costs for the current UTC
+day and calendar month before dispatch. Once a limit is reached, other eligible
+providers can still serve the request. If all are excluded, the gateway returns
+402. These are soft limits. In-flight requests can overshoot them. Missing
+prices, missing token usage and audio charges are unaccounted for. Keep
+provider-side spending controls in place. Daily spend aggregates survive
+history cleanup so that pruning cannot reset a monthly budget.

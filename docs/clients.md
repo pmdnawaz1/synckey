@@ -3,7 +3,7 @@ title: Connect your app
 description: Configure Python, Node.js, and LangChain clients to use the gateway.
 ---
 
-Set the client's base URL to `http://127.0.0.1:8787/v1` and pass your unified key as its API key. These examples use the environment variable from the [Quickstart](quickstart.md). For a gateway on another server, use its HTTPS URL with the same `/v1` suffix.
+Set the client's base URL to `http://127.0.0.1:8787/v1` and pass your [application key](configuration.md#application-keys-and-spending) as its API key. These examples use the environment variable from the [Quickstart](quickstart.md). For a gateway on another server, use its HTTPS URL with the same `/v1` suffix.
 
 Replace `default` with a model ID or alias if you want the application to choose a specific route. Run `synckey models` to inspect the model index.
 

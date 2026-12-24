@@ -20,6 +20,7 @@ Interactive calls wait up to 30 seconds by default when a slot is expected soon.
 | I want to… | Start here |
 | --- | --- |
 | Connect an app | [Python, JavaScript and LangChain](clients.md) · [Audio transcription](transcription.md) |
+| Process background work | [Queued responses](deferred-requests.md) · [Batch jobs](batches.md) |
 | Manage capacity | [Provider keys and limits](providers.md) · [Model fallback](routing.md) |
 | Run the gateway | [Deployment and monitoring](deployment.md) · [Configuration](configuration.md) |
 | Diagnose a failure | [Troubleshooting](troubleshooting.md) · [OpenCode and request limits](opencode-and-request-limits.md) |
