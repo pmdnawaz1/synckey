@@ -1,0 +1,9 @@
+[data-md-color-scheme="default"] { --md-typeset-a-color: #006f63; --md-accent-fg-color: #00594e; }
+[data-md-color-scheme="slate"] { --md-typeset-a-color: #74e2cb; --md-accent-fg-color: #a3f3dc; }
+.md-typeset h1 { color: var(--md-default-fg-color); font-weight: 700; letter-spacing: -.035em; }
+.md-typeset h2 { font-weight: 600; letter-spacing: -.02em; }
+.md-typeset .md-button--primary { background: #087466; border-color: #087466; color: white; }
+.md-typeset .md-button { border-radius: .35rem; margin: 0 .35rem .5rem 0; padding: .55em 1em; }
+.md-typeset table:not([class]) { font-size: .72rem; }
+.md-typeset .md-typeset__table { min-width: 100%; }
+.md-typeset .md-typeset__table table { display: table; width: 100%; }

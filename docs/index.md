@@ -1,27 +1,27 @@
----
-title: Overview
-description: Use one local gateway to connect your app to multiple AI providers.
-section: Get started
-nav_order: 10
----
+# One gateway for your AI providers
 
-synckey gives your app one OpenAI-compatible URL and one gateway key. You add your provider keys to synckey, choose a model in your request, and let the gateway handle the upstream credentials and routing.
+Point your app at synckey with one API key. It selects an eligible provider key, tracks rate limits and can **queue background requests** until capacity returns.
 
-## Start here
+[Send your first request](quickstart.md){ .md-button .md-button--primary }
+[Queue a request](deferred-requests.md){ .md-button }
 
-1. [Install synckey and send a request](quickstart.html).
-2. [Connect your app](clients.html) with an existing OpenAI-compatible client.
-3. [Add provider keys](providers.html) and [choose how fallback works](routing.html).
+## What happens when keys are busy?
 
-## What the gateway does
+Interactive calls wait up to 30 seconds by default when a slot is expected soon. For background work, add `X-Synckey-Defer: true` to a non-streaming JSON request. Check the HTTP status before reading the response.
 
-Your app sends a request to synckey. The gateway checks your unified key, resolves the model, and picks an eligible provider key. It forwards the request, returns the provider's response, and records usage and routing events. If capacity runs out, it can try other eligible keys or [queue a JSON request](deferred-requests.html) for later.
+| Status | What your app should do |
+| --- | --- |
+| **200 OK** | Use the answer immediately. |
+| **202 Accepted** | Save `result_url`. [Poll for the answer](deferred-requests.md#collect-the-answer) without resending the prompt. |
+| **429 Too Many Requests** | Check `Retry-After` before retrying. No job ID was issued. |
 
-The [gateway and its SQLite database](architecture.html) run on your machine or server. Inference runs wherever the selected provider runs. A local provider can keep inference on your machine.
+## Find a guide
 
-## Where to go next
-
-- [Configuration](configuration.html) covers the settings file, environment variables, and defaults.
-- [API reference](api-reference.html) covers HTTP endpoints, headers, and response codes.
-- [Deploy and operate](deployment.html) covers service setup, storage, and restarts.
-- [Troubleshooting](troubleshooting.html) walks through common failures.
+| I want to… | Start here |
+| --- | --- |
+| Connect an app | [Python, JavaScript and LangChain](clients.md) · [Audio transcription](transcription.md) |
+| Manage capacity | [Provider keys and limits](providers.md) · [Model fallback](routing.md) |
+| Run the gateway | [Deployment and monitoring](deployment.md) · [Configuration](configuration.md) |
+| Diagnose a failure | [Troubleshooting](troubleshooting.md) · [OpenCode and request limits](opencode-and-request-limits.md) |
+| Look up a command or endpoint | [CLI](cli-reference.md) · [HTTP API](api-reference.md) |
+| Work on synckey | [Developer setup](development.md) · [Request lifecycle](architecture.md) |

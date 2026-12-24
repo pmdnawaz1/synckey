@@ -1,8 +1,6 @@
 ---
 title: API reference
 description: Look up gateway endpoints, request headers, and HTTP status codes.
-section: Reference
-nav_order: 70
 ---
 
 Use `http://127.0.0.1:8787` as the base URL for raw HTTP calls with the default settings. Use `http://127.0.0.1:8787/v1` for OpenAI-compatible SDKs.
@@ -12,6 +10,7 @@ Use `http://127.0.0.1:8787` as the base URL for raw HTTP calls with the default 
 | Method | Path | What it does |
 | --- | --- | --- |
 | GET | `/healthz` | Reports gateway health, provider IDs, indexed model count, and key counts. |
+| GET | `/v1/status` | Inspect live gateway status with the unified key. |
 | GET | `/v1/models` | Lists indexed model and provider pairs, including known tier labels. |
 | POST | `/v1/chat/completions` | Sends chat messages. Supports streaming with `"stream": true`. |
 | POST | `/v1/embeddings` | Forwards supported embedding inputs. |
@@ -27,10 +26,11 @@ Use `http://127.0.0.1:8787` as the base URL for raw HTTP calls with the default 
 | --- | --- |
 | `Authorization: Bearer YOUR_SYNCKEY_KEY` | All listed endpoints except `/healthz`. |
 | `Content-Type: application/json` | Chat, embeddings, and legacy completion POSTs. |
+| `X-Synckey-Defer: true` or `Prefer: respond-async` | Allow [queued responses](deferred-requests.md) for non-streaming JSON when capacity runs out. |
 | `X-Provider: PROVIDER_ID` | Optionally prefer a provider for JSON requests or pin one for transcription. |
 | `X-Quality-Floor: TIER` | Optionally set the model substitution floor on JSON requests. Use `frontier`, `high`, `mid`, or `low`. |
 
-For multipart requests, let your HTTP client set the content type and boundary. See [Audio transcription](transcription.html).
+For multipart requests, let your HTTP client set the content type and boundary. See [Audio transcription](transcription.md).
 
 ## JSON bodies
 
@@ -50,12 +50,12 @@ Swap in an embedding model your account has access to when using `/v1/embeddings
 | Status | Meaning |
 | --- | --- |
 | 200 | Success. Typical JSON responses use the upstream format. Active streams send chunks. |
-| 202 | Accepted for later processing. Follow `result_url`. |
+| 202 | Queued or running. Send an authenticated GET to `result_url`. |
 | 400 | Invalid body, missing model and default, or a request the upstream rejected. |
 | 401 | The gateway could not authenticate the request, or an upstream authentication error was returned. Check the response and key state. |
 | 404 | The model could not be routed, the upstream did not find it, or the deferred ID is unknown or expired. |
 | 413 | The body exceeded a gateway limit or the request exceeded a provider's request limit. |
-| 429 | Rate limited. Use `Retry-After` when supplied. |
-| 503 | The route has no usable key, the deferred queue is full, or the upstream is unavailable. |
+| 429 | Rate limited or queue full. Use `Retry-After` when supplied. |
+| 503 | The route has no usable key or the upstream is unavailable. |
 
 Gateway-generated errors use an `error` object with a `message` and `type`. Some upstream errors pass through in the upstream format. Use the HTTP status and response body together for diagnostics.

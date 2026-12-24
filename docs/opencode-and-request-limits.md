@@ -1,8 +1,6 @@
 ---
 title: Streaming and request limits
 description: Diagnose failed streams and oversized requests from clients such as OpenCode.
-section: Operate
-nav_order: 130
 ---
 
 Long agent sessions can send tool outputs, past messages, and other context in every chat request. If a stream fails or reports `All N attempts failed`, inspect the same request without streaming to see the HTTP error and response body.

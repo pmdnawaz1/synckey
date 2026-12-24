@@ -1,8 +1,6 @@
 ---
 title: Deploy and operate
 description: Run synckey as a service, protect its state, and monitor traffic.
-section: Operate
-nav_order: 110
 ---
 
 ## Run under a supervisor
@@ -35,4 +33,6 @@ Restrict direct access to the gateway. `/healthz` requires no key and exposes pr
 
 Use `synckey dash` for an interactive view, `synckey events` for recent rate limits and routing changes, and `synckey usage --spend` for estimated token costs. Compare estimates with your provider invoice for billing.
 
-Start with one worker. Extra workers require foreground mode and maintain separate in-memory key pools. For example, four workers with a local cap of 60 requests per minute per key can together allow about 240 requests per minute against that key. Durable key health state is shared through SQLite. Account for all workers when setting caps.
+Run one gateway worker per state directory. In v0.2.8, live key limits and queue ownership are process-local and `serve` rejects worker counts above one. Check `GET /v1/status` with your unified key to inspect the running gateway.
+
+For long-lived installations set `gateway.history_days` to limit usage and event history. [Queue retention](configuration.md#deferred-request-defaults) is separate. Check `synckey deferred list` for pending work before taking the gateway offline.

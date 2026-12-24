@@ -1,11 +1,9 @@
 ---
 title: Configuration
 description: Find the settings file, environment variables, and gateway defaults.
-section: Configure
-nav_order: 60
 ---
 
-synckey reads TOML from `~/.synckey/config.toml` by default. Create the file if it does not exist. Keep one copy of each named table and restart the gateway after changing the file. Settings left out use the defaults below.
+synckey reads TOML from `~/.synckey/config.toml` by default. Create the file if it does not exist. Keep one copy of each named table and restart after changing gateway, queue or provider settings. Settings left out use the defaults below.
 
 ## Files and environment
 
@@ -17,7 +15,7 @@ synckey reads TOML from `~/.synckey/config.toml` by default. Create the file if 
 | `secret.key` | Encryption key for stored upstream credentials. Keep it with the database when moving an installation. |
 | `gateway.log` | Gateway log when running in detached mode. |
 
-Provider environment variables can be used for model discovery and key imports. Import the key into the pool with `synckey keys add PROVIDER --from-env` before relying on it for gateway requests. See [Providers and keys](providers.html).
+Provider environment variables can be used for model discovery and key imports. Import the key into the pool with `synckey keys add PROVIDER --from-env` before relying on it for gateway requests. See [Providers and keys](providers.md).
 
 ## Gateway defaults
 
@@ -29,9 +27,13 @@ request_timeout = 120.0
 max_connections = 600
 max_keepalive = 300
 max_json_body_bytes = 8388608
+capacity_wait = 30.0
+history_days = 0
 ```
 
 `request_timeout` is in seconds. The connection limits apply to the gateway's upstream HTTP client. The JSON body limit is in bytes and must be a positive integer. Audio uploads have a separate limit. The `serve --host` and `serve --port` flags override the corresponding file values for that run.
+
+`capacity_wait` sets the maximum local capacity wait in seconds for interactive JSON calls. Zero returns a rate limit immediately when capacity is unavailable. [Queue-aware clients](deferred-requests.md) can accept a job ID instead. `history_days` defaults to unlimited usage and event history. Set a positive number of days to enable pruning.
 
 ## Routing defaults
 
@@ -45,7 +47,7 @@ default_cooldown = 20.0
 deep_cooling_threshold = 60.0
 ```
 
-`priority` lists preferred provider IDs in order. `max_retries` controls extra upstream attempts after the initial attempt. The cooldown settings are in seconds. See [Models and routing](routing.html) for how these settings interact.
+`priority` lists preferred provider IDs in order. `max_retries` controls extra upstream attempts after the initial attempt. The cooldown settings are in seconds. See [Models and routing](routing.md) for how these settings interact.
 
 ## Model tiers and prices
 
@@ -68,4 +70,4 @@ max_queue = 1000
 max_queue_age = 86400.0
 ```
 
-`ttl` controls retention of finished responses, `poll` controls the worker's scan interval, and `max_queue_age` limits how long jobs may wait. All three use seconds. `max_queue` is the number of waiting requests admitted to the queue. See [Deferred requests](deferred-requests.html) for the client flow.
+`ttl` controls retention of finished responses, `poll` controls the worker's scan interval, and `max_queue_age` limits how long jobs may wait. All three use seconds. `max_queue` is the number of waiting requests admitted to the queue. See [Deferred requests](deferred-requests.md) for the client flow.

@@ -1,8 +1,6 @@
 ---
 title: Troubleshooting
 description: Diagnose connection, authentication, routing, and provider failures.
-section: Operate
-nav_order: 120
 ---
 
 ## Check the gateway first
@@ -30,8 +28,8 @@ Run `synckey models --refresh`, verify the exact upstream model ID, and check th
 
 ## HTTP 202 or HTTP 429
 
-A 202 means the request is queued. Poll the path in the response with the same unified key. A 429 means the request was rate limited. Wait for `Retry-After` when present. For repeated cooldowns, inspect recent events, reduce concurrency, and compare local key caps with the provider account's limits.
+A 202 means your [opt-in request](deferred-requests.md) is queued or running. Poll the path in the response with the same unified key. A 429 means the request was rate limited. Wait for `Retry-After` when present. For repeated cooldowns, inspect recent events, reduce concurrency, and compare local key caps with the provider account's limits.
 
 ## HTTP 413 or a failed stream
 
-For JSON, check the body limit in `gateway.max_json_body_bytes`; for audio, check the multipart size. Providers can also enforce per-request token or file limits. [Troubleshoot streaming and request limits](opencode-and-request-limits.html) to separate the gateway limit from the provider's limit and recover the upstream error.
+For JSON, check the body limit in `gateway.max_json_body_bytes`; for audio, check the multipart size. Providers can also enforce per-request token or file limits. [Troubleshoot streaming and request limits](opencode-and-request-limits.md) to separate the gateway limit from the provider's limit and recover the upstream error.

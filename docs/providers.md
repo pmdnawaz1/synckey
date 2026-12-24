@@ -1,8 +1,6 @@
 ---
 title: Providers and keys
 description: Add upstream credentials and connect custom OpenAI-compatible endpoints.
-section: Configure
-nav_order: 40
 ---
 
 Run `synckey providers` to list built-in provider IDs and signup links. A provider must support the requested endpoint and model, and your account must have access to both.
@@ -47,4 +45,4 @@ auth = "bearer"
 
 The supported auth styles are `bearer`, `x-api-key`, and `query:PARAMETER`. Add the provider credential with `synckey keys add localai`, refresh the index, and restart the gateway after TOML changes. If the upstream model list is unavailable, try `localai/MODEL_ID` using the model ID the endpoint accepts.
 
-You can add `patterns` for model IDs that synckey should recognize before discovery. These are regular expressions searched within the model name. For transcription, use `transcription_path` and `transcription_models` instead. Those patterns must match the entire model ID. See [Audio transcription](transcription.html) for a multipart request example.
+You can add `patterns` for model IDs that synckey should recognize before discovery. These are regular expressions searched within the model name. For transcription, use `transcription_path` and `transcription_models` instead. Those patterns must match the entire model ID. See [Audio transcription](transcription.md) for a multipart request example.

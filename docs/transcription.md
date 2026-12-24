@@ -1,8 +1,6 @@
 ---
 title: Audio transcription
 description: Send audio through a supported speech-to-text provider.
-section: Reference
-nav_order: 80
 ---
 
 Send an audio file and an explicit model as multipart form fields to `POST /v1/audio/transcriptions`. The provider decides which audio formats, languages, and optional fields it accepts.

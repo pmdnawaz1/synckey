@@ -1,8 +1,6 @@
 ---
 title: Quickstart
 description: Install synckey, add a provider, and send a chat request.
-section: Get started
-nav_order: 20
 ---
 
 Use Python 3.11 or newer for these instructions. You also need an API key and access to a chat model from at least one provider.
@@ -48,6 +46,6 @@ curl -i http://127.0.0.1:8787/v1/chat/completions \
   -d '{"model":"default","messages":[{"role":"user","content":"Say hello in one sentence."}]}'
 ```
 
-HTTP 200 returns a chat response. HTTP 202 includes a URL to [check the queued request](deferred-requests.html). If routing fails, run `synckey models --refresh` and retry with a chat model that your provider account can access.
+HTTP 200 returns a chat response. If the gateway is busy, this call may wait or return HTTP 429. To accept a job ID instead, [opt in to queued responses](deferred-requests.md). If routing fails, run `synckey models --refresh` and retry with a chat model that your provider account can access.
 
 Press Ctrl+C to stop a foreground gateway. For a detached gateway, run `synckey serve` to start it and `synckey stop` to stop it.

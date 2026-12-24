@@ -30,3 +30,7 @@ test_all.py
 .idea/
 .vscode/
 .DS_Store
+
+# Zensical
+/site/
+/.cache/

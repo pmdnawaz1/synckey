@@ -1,8 +1,6 @@
 ---
 title: How the gateway works
 description: Follow a request through authentication, routing, provider calls, and storage.
-section: Operate
-nav_order: 140
 ---
 
 synckey runs an HTTP gateway in front of your AI providers. Your application owns the request. The gateway owns route selection, upstream credentials, and retries. The selected provider runs inference.
@@ -15,10 +13,10 @@ synckey runs an HTTP gateway in front of your AI providers. Your application own
 4. **Forward the request.** The gateway sends the data to the provider API using that provider's authentication scheme. JSON and stream chunks come back to your app. Retryable failures can lead to another upstream attempt.
 5. **Record the outcome.** The gateway records usage and routing events so the CLI and API can show what happened.
 
-An accepted deferred request takes an extra step. The gateway stores the request body, a background worker attempts it when eligible capacity returns, and the polling endpoint serves its stored response. See [Deferred requests](deferred-requests.html).
+An accepted deferred request takes an extra step. The gateway stores the request body, a background worker attempts it when eligible capacity returns, and the polling endpoint serves its stored response. See [Deferred requests](deferred-requests.md).
 
 ## State and concurrency
 
 SQLite stores encrypted credentials, model preferences, routing events, usage, durable key state, and deferred requests. The local encryption key lives separately in the state directory. The gateway keeps a model index and per-key rate limit accounting in memory.
 
-A provider can enforce stricter limits than the local pool. Local token accounting estimates the size of a request for routing purposes. The usage totals use the data recorded from completed attempts. Use [Deploy and operate](deployment.html) when running multiple workers or moving an existing instance.
+A provider can enforce stricter limits than the local pool. Local token accounting estimates the size of a request for routing purposes. The usage totals use the data recorded from completed attempts. Use [Deploy and operate](deployment.md) when monitoring or moving an existing instance.

@@ -1,8 +1,6 @@
 ---
 title: CLI reference
 description: Find commands for setup, routing, and day-to-day operations.
-section: Reference
-nav_order: 100
 ---
 
 Run `synckey --help` to list commands and `synckey COMMAND --help` for command-specific options. Examples use uppercase placeholders for values you supply.

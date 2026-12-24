@@ -1,8 +1,6 @@
 ---
 title: Deferred requests
 description: Handle HTTP 202 when the gateway queues a JSON request.
-section: Reference
-nav_order: 90
 ---
 
 When eligible keys exist but none has immediate capacity, synckey can store a JSON request in SQLite and process it once capacity returns. The caller gets HTTP 202 and a request ID.
@@ -42,6 +40,6 @@ Keep a client-side polling deadline. A 202 means the original POST was accepted,
 
 ## Operate the queue
 
-Use `synckey deferred list` to inspect recent jobs and `synckey deferred get ID` to inspect a specific job. The waiting limit defaults to 1,000 jobs. Completed responses are retained for one hour by default. See [Configuration](configuration.html) to tune the queue or disable it if your client needs an immediate success or error.
+Use `synckey deferred list` to inspect recent jobs and `synckey deferred get ID` to inspect a specific job. The waiting limit defaults to 1,000 jobs. Completed responses are retained for one hour by default. See [Configuration](configuration.md) to tune the queue or disable it if your client needs an immediate success or error.
 
 Queued request bodies and stored results can contain prompts and other application data. Protect the SQLite file and any backups accordingly.
