@@ -418,15 +418,10 @@ JSON response, ready to use.
 | **Disk** | SQLite DB (~1MB per 10K requests) | Configurable TTL |
 | **Latency Overhead** | 2-5ms | Adds ~10ms at 100 concurrent |
 
-synckey is designed for **minimal footprint**. The gateway is single-process async by default (uvicorn with 1 worker), which handles hundreds of concurrent requests. For CPU-bound throughput you can add workers:
-
-```bash
-synckey serve --foreground --workers 4   # 4 uvicorn worker processes
-```
-
-> **Note:** each worker keeps its own in-memory key pool, so per-key rate
-> limits apply *per worker* (4 workers × 60 RPM cap ≈ 240 RPM total). Durable
-> health state (cooling/dead keys) is still shared via SQLite.
+SyncKey runs a single asynchronous worker. Keep one gateway process per database.
+Each process maintains its own rate limits and key health, and starting another
+worker can cause a queued request to run twice. Both foreground and background
+modes reject worker counts other than one.
 
 ---
 
@@ -560,7 +555,6 @@ synckey setup --force              # regenerate unified key
 synckey serve                      # detach once listening; logs to ~/.synckey/gateway.log
 synckey serve --foreground         # keep in foreground (Ctrl+C to stop)
 synckey serve --port 9000          # custom port
-synckey serve --foreground --workers 4  # multi-process (foreground only; see Resource Usage)
 synckey stop                       # stop the background gateway
 
 # Key management

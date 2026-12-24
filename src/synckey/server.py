@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+import hmac
 import json
 import math
 import time
@@ -34,6 +35,7 @@ import orjson
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from . import __version__
 from .audio import transcriptions
 from .context import Context
 from .db import sha256
@@ -153,7 +155,7 @@ def authorized(ctx: Context, request: Request) -> bool:
         return False
     header = request.headers.get("authorization", "")
     token = header[7:].strip() if header[:7].lower() == "bearer " else header.strip()
-    return bool(token) and sha256(token) == expected
+    return bool(token) and hmac.compare_digest(sha256(token), expected)
 
 
 def unauthorized() -> JSONResponse:
@@ -209,7 +211,7 @@ async def lifespan(app: FastAPI):
 def create_app(ctx: Context | None = None) -> FastAPI:
     owns_ctx = ctx is None
     ctx = ctx or Context()
-    app = FastAPI(title="synckey gateway", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="synckey gateway", version=__version__, lifespan=lifespan)
     app.state.ctx = ctx
     app.state.owns_ctx = owns_ctx
 

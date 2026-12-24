@@ -49,15 +49,13 @@ def test_success_records_usage_and_cost(ctx):
             json={"model": "groq/llama-3.3-70b-versatile", "messages": []},
         )
     assert r.status_code == 200
-    # Usage written to DB (flush may be async; check after brief settle)
-    import time; time.sleep(0.7)
     totals = ctx.db.usage_totals()
     assert totals["requests"] == 1
     assert totals["total_tokens"] == 15
 
 
 @respx.mock
-def test_429_eaten_failover_to_second_key(ctx):
+def test_rate_limit_retries_with_second_key(ctx):
     _add(ctx, n=2)
     route = respx.post(GROQ_CHAT)
     route.side_effect = [
@@ -177,19 +175,33 @@ def test_404_model_is_removed_from_models_list(ctx):
     assert "gpt-oss-120b" in ids
 
 
-def test_quality_floor_header_parsed(ctx):
-    _add(ctx, n=1)
-    ctx.router._index = {"claude-opus-4-8": {"groq"}}
-    ctx.router._rebuild_tier_index()
-    # Just verify the server doesn't crash when the header is present.
+@pytest.mark.parametrize(("floor", "expected"), [
+    pytest.param(None, 429, id="preserve-frontier-by-default"),
+    pytest.param("high", 200, id="allow-high-fallback"),
+])
+@respx.mock
+def test_quality_floor_controls_lower_tier_fallback(ctx, floor, expected):
+    primary = _add(ctx, provider="anthropic", n=1)[0]
+    _add(ctx, provider="openai", n=1)
+    ctx.router.merge_provider_models("anthropic", ["claude-opus-4-8"])
+    ctx.router.merge_provider_models("openai", ["gpt-4o"])
+    ctx.pool.on_rate_limit(primary, retry_after=120)
+    fallback = respx.post(OPENAI_CHAT).respond(200, json={"choices": []})
+    headers = {**AUTH, "X-Quality-Floor": floor} if floor else AUTH
+
     with TestClient(create_app(ctx)) as client:
-        r = client.post(
-            "/v1/chat/completions",
-            headers={**AUTH, "X-Quality-Floor": "high"},
+        response = client.post(
+            "/v1/chat/completions", headers=headers,
             json={"model": "claude-opus-4-8", "messages": []},
         )
-    # No real upstream; key is tried, connection refused -> 502. Should not 500.
-    assert r.status_code in (200, 401, 404, 502, 503)
+
+    assert response.status_code == expected
+    if floor:
+        assert response.headers["X-Synckey-Model"] == "gpt-4o"
+        assert fallback.call_count == 1
+    else:
+        assert not fallback.called
+        assert int(response.headers["Retry-After"]) > 0
 
 
 @respx.mock
@@ -337,7 +349,7 @@ def test_cross_provider_fallback_off_stays_on_first_provider(ctx):
 
 
 @respx.mock
-def test_tpm_limit_enforced(ctx):
+def test_request_larger_than_every_tpm_limit_returns_413_without_queueing(ctx):
     ctx.db.add_key("groq", "k", ctx.box.seal("s"), tpm_limit=5)
     with TestClient(create_app(ctx)) as client:
         r = client.post(
@@ -436,7 +448,8 @@ def test_usage_endpoint_reports_totals(ctx):
             headers=AUTH,
             json={"model": "groq/llama-3.3-70b-versatile", "messages": []},
         )
-        import time; time.sleep(0.7)  # usage writer flushes every 0.5s
+    # Closing the first lifespan drains the usage writer.
+    with TestClient(create_app(ctx)) as client:
         r = client.get("/v1/usage", headers=AUTH)
     assert r.status_code == 200
     body = r.json()
@@ -510,7 +523,6 @@ def test_stream_success_passthrough_and_usage(ctx):
     assert r.status_code == 200
     assert b'data: {"choices": [{"delta": {"content": "Hello"}}]}' in body
     assert b"data: [DONE]" in body
-    import time; time.sleep(0.7)
     assert ctx.db.usage_totals()["total_tokens"] == 8
 
 
@@ -538,3 +550,10 @@ def test_tier_fallback_on_deep_cooling(ctx):
     import json as _json
     assert _json.loads(openai_route.calls.last.request.content)["model"] == "gpt-5"
     assert any(e["type"] == "tier_fallback" for e in ctx.db.recent_events(10))
+
+
+def test_gateway_reports_installed_version(ctx):
+    from importlib.metadata import version
+    from synckey import __version__
+
+    assert create_app(ctx).version == __version__ == version("synckey")

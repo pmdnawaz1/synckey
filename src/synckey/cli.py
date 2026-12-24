@@ -877,13 +877,19 @@ def serve(
     host: str = typer.Option(None, "--host", "-h"),
     port: int = typer.Option(None, "--port", "-p"),
     background: bool = typer.Option(True, "--background/--foreground", "-b/-f", help="Detach once the gateway is listening (default); --foreground blocks until Ctrl+C."),
-    workers: int = typer.Option(1, "--workers", "-w", help="Uvicorn worker processes (foreground only; each worker keeps its own key pool)."),
+    workers: int = typer.Option(1, "--workers", "-w", help="Only one worker is supported because rate limits are process-local."),
 ):
     """Run the unified OpenAI-compatible gateway (background by default)."""
     import subprocess
     import sys
     import os
     import time
+
+    if workers != 1:
+        raise typer.BadParameter(
+            "Use --workers 1. Multiple processes cannot share live key limits or queue ownership.",
+            param_hint="--workers",
+        )
 
     ctx = load_ctx()
     if not ctx.unified_key_hash():
@@ -923,17 +929,13 @@ def serve(
     )
     ctx.close()
 
-    if background and workers > 1:
-        err_con.print("[red]--workers is only supported in foreground mode.[/]")
-        raise typer.Exit(1)
-
     if background:
         ensure_home()
         code = (
             "from synckey.server import create_app;"
             "import uvicorn;"
             f"uvicorn.run(create_app(), host={bind_host!r}, port={bind_port}, "
-            "log_level='warning', access_log=False)"
+            "workers=1, log_level='warning', access_log=False)"
         )
         log = open(_log_file(), "ab")
         kwargs = {"cwd": os.getcwd(), "stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT}
@@ -967,33 +969,18 @@ def serve(
         )
         return
 
-    if workers > 1:
-        console.print(
-            f"[yellow]Note:[/] {workers} workers each keep their own key pool; "
-            "per-key rate limits apply per worker."
-        )
     import uvicorn
     from .server import create_app
 
     try:
-        if workers > 1:
-            uvicorn.run(
-                "synckey.server:create_app",
-                factory=True,
-                host=bind_host,
-                port=bind_port,
-                workers=workers,
-                log_level="warning",
-                access_log=False,
-            )
-        else:
-            uvicorn.run(
-                create_app(),
-                host=bind_host,
-                port=bind_port,
-                log_level="warning",
-                access_log=False,
-            )
+        uvicorn.run(
+            create_app(),
+            host=bind_host,
+            port=bind_port,
+            workers=1,
+            log_level="warning",
+            access_log=False,
+        )
     except KeyboardInterrupt:
         pass
 

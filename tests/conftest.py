@@ -1,15 +1,11 @@
-import os
-import tempfile
-
 import pytest
 
 
 @pytest.fixture()
-def synckey_home(monkeypatch):
-    d = tempfile.mkdtemp(prefix="synckey-test-")
-    monkeypatch.setenv("SYNCKEY_HOME", d)
+def synckey_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("SYNCKEY_HOME", str(tmp_path))
     monkeypatch.delenv("SYNCKEY_DB", raising=False)
-    yield d
+    return tmp_path
 
 
 @pytest.fixture()
