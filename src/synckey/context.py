@@ -30,6 +30,11 @@ def merged_providers(settings: Settings) -> dict[str, Provider]:
                 auth=spec.get("auth", "bearer"),
                 signup=spec.get("signup", ""),
                 notes=spec.get("notes", ""),
+                strip_assistant_reasoning=spec.get(
+                    "strip_assistant_reasoning", previous.strip_assistant_reasoning if previous else False
+                ),
+                max_request_tokens=spec.get("max_request_tokens", previous.max_request_tokens if previous else None),
+                request_limit_note=spec.get("request_limit_note", previous.request_limit_note if previous else ""),
                 transcription_path=spec.get("transcription_path", previous.transcription_path if previous else None),
                 transcription_models=tuple(spec.get("transcription_models", previous.transcription_models if previous else ())),
             )
