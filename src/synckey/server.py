@@ -38,7 +38,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from . import __version__
 from .audio import transcriptions
 from .context import Context
-from .db import sha256
+from .db import Database, sha256
+from .history import dashboard_rows, maintain_history, read_history
 from .deferred import estimate_eta, new_request_id
 from .keypool import parse_retry_after, Candidate
 from .providers import Provider
@@ -207,7 +208,9 @@ async def lifespan(app: FastAPI):
     app.state.writer = UsageWriter(ctx.db.path)
     app.state.writer.start()
     app.state.refresh = Refresh(ctx)
-    watcher = asyncio.create_task(app.state.refresh.run())
+    tasks = [asyncio.create_task(app.state.refresh.run())]
+    if s.history_days:
+        tasks.append(asyncio.create_task(maintain_history(ctx.db.path, s.history_days)))
     app.state.worker_task = None
     if s.deferred_enabled:
         ctx.db.reset_running_deferred()  # recover jobs interrupted by a crash
@@ -215,8 +218,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        watcher.cancel()
-        await asyncio.gather(watcher, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         if app.state.worker_task is not None:
             app.state.worker_task.cancel()
             try:
@@ -269,7 +273,7 @@ def create_app(ctx: Context | None = None) -> FastAPI:
     async def status(request: Request):
         if not authorized(ctx, request):
             return unauthorized()
-        stats = ctx.db.key_stats()
+        stats, recent, chains = await asyncio.to_thread(read_history, ctx.db.path, dashboard_rows)
         keys = []
         for key in ctx.db.list_keys(enabled_only=True):
             state = ctx.states.get(key.id)
@@ -286,15 +290,15 @@ def create_app(ctx: Context | None = None) -> FastAPI:
             "index_age_seconds": int(age) if math.isfinite(age) else None,
             "model_refresh_errors": ctx.router.refresh_errors,
             "settings_error": app.state.refresh.error,
-            "recent": [{k: row[k] for k in fields} for row in ctx.db.recent_usage(6)],
-            "chains": [dict(row) for row in ctx.db.recent_routing_chains(15)],
+            "recent": [{k: row[k] for k in fields} for row in recent],
+            "chains": [dict(row) for row in chains],
         }
 
     @app.get("/v1/usage")
     async def usage_summary(request: Request):
         if not authorized(ctx, request):
             return unauthorized()
-        totals = ctx.db.usage_totals()
+        totals = await asyncio.to_thread(read_history, ctx.db.path, Database.usage_totals)
         return {
             "requests": totals["requests"] or 0,
             "total_tokens": totals["total_tokens"] or 0,
@@ -309,7 +313,7 @@ def create_app(ctx: Context | None = None) -> FastAPI:
     async def events(request: Request, limit: int = 50):
         if not authorized(ctx, request):
             return unauthorized()
-        rows = ctx.db.recent_events(limit)
+        rows = await asyncio.to_thread(read_history, ctx.db.path, Database.recent_events, limit)
         return {
             "events": [
                 {

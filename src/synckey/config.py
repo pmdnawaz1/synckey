@@ -46,6 +46,7 @@ def config_path() -> Path:
 class Settings:
     host: str = "127.0.0.1"
     port: int = 8787
+    history_days: int = 0
     capacity_wait: float = 30.0
     request_timeout: float = 120.0
     max_connections: int = 600
@@ -75,6 +76,8 @@ class Settings:
     deferred_max_queue_age: float = 86400.0  # drop a job that never ran within this window
 
     def __post_init__(self) -> None:
+        if type(self.history_days) is not int or not 0 <= self.history_days <= 36500:
+            raise ValueError("gateway.history_days must be an integer between 0 and 36500.")
         if not math.isfinite(self.capacity_wait) or self.capacity_wait < 0:
             raise ValueError("gateway.capacity_wait must be finite and nonnegative.")
         if type(self.max_json_body_bytes) is not int or self.max_json_body_bytes <= 0:
@@ -93,6 +96,7 @@ class Settings:
         return cls(
             host=gw.get("host", cls.host),
             port=gw.get("port", cls.port),
+            history_days=gw.get("history_days", cls.history_days),
             capacity_wait=gw.get("capacity_wait", cls.capacity_wait),
             request_timeout=gw.get("request_timeout", cls.request_timeout),
             max_connections=gw.get("max_connections", cls.max_connections),
@@ -125,6 +129,7 @@ class Settings:
                 pass
         data.setdefault("gateway", {})["host"] = self.host
         data.setdefault("gateway", {})["port"] = self.port
+        data.setdefault("gateway", {})["history_days"] = self.history_days
         data.setdefault("gateway", {})["capacity_wait"] = self.capacity_wait
         data.setdefault("gateway", {})["request_timeout"] = self.request_timeout
         data.setdefault("gateway", {})["max_connections"] = self.max_connections
