@@ -10,8 +10,6 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
-from rich.layout import Layout
-from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -296,7 +294,7 @@ def models(
         color = {"frontier": "red", "high": "magenta", "mid": "yellow", "low": "dim"}.get(tier_name, "")
         table.add_row(model, pid, f"[{color}]{tier_name}[/]" if color else tier_name)
     console.print(table)
-    console.print(f"[dim]Index age: {int(ctx.router.index_age())}s. Use --refresh to update.[/]")
+    console.print(f"[dim]Index age: {ctx.router.index_age():.0f}s. Use --refresh to update.[/]")
     ctx.close()
 
 
@@ -743,8 +741,8 @@ def _run_guide():
     input("\n   Press Enter to continue...")
 
     console.print("\n[bold cyan]4. When all keys are cooling[/]")
-    console.print("   Instead of failing, synckey QUEUES your request and gives you")
-    console.print("   a poll URL. It runs automatically when a key frees up.")
+    console.print("   SyncKey waits briefly or returns 429 with Retry-After.")
+    console.print("   For background JSON requests, send X-Synckey-Defer: true to allow queueing.")
     console.print("   GET /v1/requests/<id> to check the result.")
     input("\n   Press Enter to continue...")
 
@@ -879,13 +877,19 @@ def serve(
     host: str = typer.Option(None, "--host", "-h"),
     port: int = typer.Option(None, "--port", "-p"),
     background: bool = typer.Option(True, "--background/--foreground", "-b/-f", help="Detach once the gateway is listening (default); --foreground blocks until Ctrl+C."),
-    workers: int = typer.Option(1, "--workers", "-w", help="Uvicorn worker processes (foreground only; each worker keeps its own key pool)."),
+    workers: int = typer.Option(1, "--workers", "-w", help="Only one worker is supported because rate limits are process-local."),
 ):
     """Run the unified OpenAI-compatible gateway (background by default)."""
     import subprocess
     import sys
     import os
     import time
+
+    if workers != 1:
+        raise typer.BadParameter(
+            "Use --workers 1. Multiple processes cannot share live key limits or queue ownership.",
+            param_hint="--workers",
+        )
 
     ctx = load_ctx()
     if not ctx.unified_key_hash():
@@ -918,16 +922,12 @@ def serve(
             f"max_retries:      {ctx.settings.max_retries}\n"
             f"tier fallback:    {'on' if ctx.settings.tier_fallback_enabled else 'off'}\n"
             f"deferred queue:   {'on' if ctx.settings.deferred_enabled else 'off'}"
-            f" (202 + poll when all keys cooling; TTL {int(ctx.settings.deferred_ttl)}s)\n"
+            f" (opt-in 202 + poll when busy; TTL {int(ctx.settings.deferred_ttl)}s)\n"
             f"quality floor:    per-request via X-Quality-Floor header",
             border_style="green",
         )
     )
     ctx.close()
-
-    if background and workers > 1:
-        err_con.print("[red]--workers is only supported in foreground mode.[/]")
-        raise typer.Exit(1)
 
     if background:
         ensure_home()
@@ -935,7 +935,7 @@ def serve(
             "from synckey.server import create_app;"
             "import uvicorn;"
             f"uvicorn.run(create_app(), host={bind_host!r}, port={bind_port}, "
-            "log_level='warning', access_log=False)"
+            "workers=1, log_level='warning', access_log=False)"
         )
         log = open(_log_file(), "ab")
         kwargs = {"cwd": os.getcwd(), "stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT}
@@ -969,33 +969,18 @@ def serve(
         )
         return
 
-    if workers > 1:
-        console.print(
-            f"[yellow]Note:[/] {workers} workers each keep their own key pool; "
-            "per-key rate limits apply per worker."
-        )
     import uvicorn
     from .server import create_app
 
     try:
-        if workers > 1:
-            uvicorn.run(
-                "synckey.server:create_app",
-                factory=True,
-                host=bind_host,
-                port=bind_port,
-                workers=workers,
-                log_level="warning",
-                access_log=False,
-            )
-        else:
-            uvicorn.run(
-                create_app(),
-                host=bind_host,
-                port=bind_port,
-                log_level="warning",
-                access_log=False,
-            )
+        uvicorn.run(
+            create_app(),
+            host=bind_host,
+            port=bind_port,
+            workers=1,
+            log_level="warning",
+            access_log=False,
+        )
     except KeyboardInterrupt:
         pass
 
@@ -1300,7 +1285,7 @@ def test(
                 )
                 if resp.status_code == 200:
                     result = "[green]ok[/]"
-                elif resp.status_code in (401, 403):
+                elif resp.status_code == 401:
                     result = "[red]auth failed (key dead/expired)[/]"
                     ctx.pool.on_dead(k.id, f"HTTP {resp.status_code} during health check")
                 elif resp.status_code == 429:
@@ -1402,194 +1387,30 @@ def _run_test_calls(ctx, provider, model, calls):
     console.print(table)
 
 
-def _read_key(timeout: float) -> str | None:
-    """Poll for a single keypress for up to `timeout` seconds. Windows: msvcrt.
-
-    Returns the lowercased character, or None if nothing was pressed (or the
-    platform has no non-blocking console read then it just sleeps).
-    """
-    try:
-        import msvcrt  # Windows only
-    except ImportError:
-        time.sleep(timeout)
-        return None
-    end = time.time() + timeout
-    while time.time() < end:
-        if msvcrt.kbhit():
-            try:
-                ch = msvcrt.getwch()
-            except Exception:
-                return None
-            return ch.lower()
-        time.sleep(0.05)
-    return None
-
-
 @app.command()
-def dash(interval: float = typer.Option(2.0, "--interval", "-i", help="Refresh interval (seconds).")):
-    """Live dashboard with keyboard navigation.
+def dash(
+    interval: float = typer.Option(2.0, "--interval", "-i", min=0.2),
+    url: str = typer.Option(None, "--url", help="Gateway origin, e.g. http://localhost:8787"),
+):
+    """Live dashboard. Set SYNCKEY_API_KEY or enter the unified key when prompted."""
+    import httpx
+    from .config import Settings
+    from .dashboard import run
 
-    Keys: [1] overview  [2] keys  [3] events  [4] routing  [p] pause  [r] refresh  [q] quit.
-    """
-    from .state import KeyState
-
-    ctx = load_ctx()
-    interactive = sys.stdin.isatty()
-
-    def _header(view: str, paused: bool) -> Panel:
-        totals = ctx.db.usage_totals()
-        n_live, n_cool, n_dead = ctx.states.counts(k.id for k in ctx.db.list_keys())
-        default = ctx.prefs.global_default() or "(none)"
-        state = "[yellow]PAUSED[/]" if paused else "[green]live[/]"
-        return Panel(
-            f"[bold]{totals['requests'] or 0}[/] requests  "
-            f"[cyan]{fmt_num(totals['total_tokens'])}[/] tokens  "
-            f"[green]{fmt_cost(totals['cost_usd'])}[/] spent    "
-            f"keys: [green]{n_live} live[/]  [yellow]{n_cool} cooling[/]  [red]{n_dead} dead[/]    "
-            f"default: [cyan]{default}[/]",
-            title=f"[bold]synckey {__version__}[/]  ·  view: [bold]{view}[/]  ·  {state}",
-        )
-
-    def _legend() -> Panel:
-        hint = (
-            "[bold]1[/] overview   [bold]2[/] keys   [bold]3[/] events   "
-            "[bold]4[/] routing   [bold]p[/] pause   [bold]r[/] refresh   [bold]q[/] quit"
-            if interactive
-            else "Ctrl+C to exit  ·  (interactive keys unavailable in this terminal)"
-        )
-        return Panel(hint, style="dim")
-
-    def _keys_panel() -> Panel:
-        keys = ctx.db.list_keys()
-        stats = ctx.db.key_stats()
-        all_st = ctx.states.all()
-        t = Table(show_header=True, header_style="bold", expand=True, box=None)
-        for col in ("#", "provider", "health", "rpm", "reqs", "cost"):
-            t.add_column(col)
-        for k in keys:
-            st = all_st.get(k.id)
-            ks = st if st else KeyState()
-            remaining = ks.cooldown_remaining()
-            ht = health_text(ks.health, remaining)
-            bucket = ctx.pool._buckets._buckets.get(k.id)
-            rpm_used = f"{bucket.emission_rpm():.1f}" if bucket else "0.0"
-            s = stats.get(k.id, {})
-            t.add_row(str(k.id), k.provider, ht, rpm_used, str(s.get("requests", 0)), fmt_cost(s.get("cost")))
-        return Panel(t, title="Keys")
-
-    def _events_panel() -> Panel:
-        rows = ctx.db.recent_events(10)
-        t = Table(show_header=True, header_style="bold", expand=True, box=None)
-        for col in ("when", "type", "model", "note"):
-            t.add_column(col)
-        colors = {"rate_limited": "yellow", "key_dead": "red", "tier_fallback": "magenta"}
-        for r in rows:
-            ago = int(time.time() - r["ts"])
-            etype = r["type"] or ""
-            color = colors.get(etype, "")
-            t.add_row(
-                f"{ago}s",
-                f"[{color}]{etype}[/]" if color else etype,
-                r["model"] or "",
-                (r["message"] or "")[:40],
-            )
-        return Panel(t, title="Events")
-
-    def _requests_panel() -> Panel:
-        t = Table(show_header=True, header_style="bold", expand=True, box=None)
-        for col in ("when", "provider", "model", "status", "tokens", "ms"):
-            t.add_column(col)
-        for r in ctx.db.recent_usage(6):
-            ago = int(time.time() - r["ts"])
-            status = r["status_code"] or 0
-            color = "green" if status == 200 else "red"
-            t.add_row(
-                f"{ago}s", r["provider"], r["model"],
-                f"[{color}]{status}[/]", fmt_num(r["total_tokens"]), str(r["latency_ms"] or 0),
-            )
-        return Panel(t, title="Recent requests")
-
-    def _routing_panel() -> Panel:
-        chains = ctx.db.recent_routing_chains(15)
-        if not chains:
-            return Panel(
-                "[dim]No routing chain data yet.\n"
-                "Send requests through the gateway to see the routing path here.\n"
-                "Or run: synckey test groq llama-3.3-70b-versatile 5[/]",
-                title="Routing chain",
-                border_style="cyan",
-            )
-        t = Table(show_header=True, header_style="bold", expand=True, box=None)
-        for col in ("when", "model", "provider", "key", "chain"):
-            t.add_column(col)
-        for r in chains:
-            ago = int(time.time() - r["ts"])
-            chain_text = r["chain"] or ""
-            t.add_row(
-                f"{ago}s",
-                r["model"] or "",
-                r["provider"] or "",
-                f"#{r['key_id']}" if r["key_id"] else "",
-                chain_text[:80] + ("…" if len(chain_text) > 80 else ""),
-            )
-        return Panel(t, title="Routing chain (recent)")
-
-    def _build(view: str, paused: bool) -> Layout:
-        layout = Layout()
-        layout.split_column(
-            Layout(name="header", size=3),
-            Layout(name="body"),
-            Layout(name="legend", size=3),
-        )
-        layout["header"].update(_header(view, paused))
-        layout["legend"].update(_legend())
-        if view == "keys":
-            layout["body"].split_column(
-                Layout(_keys_panel(), name="keys", ratio=2),
-                Layout(_requests_panel(), name="requests", ratio=1),
-            )
-        elif view == "events":
-            layout["body"].update(_events_panel())
-        elif view == "routing":
-            layout["body"].update(_routing_panel())
-        else:  # overview
-            layout["body"].split_column(Layout(name="top"), Layout(name="bottom", size=9))
-            layout["body"]["top"].split_row(
-                Layout(_keys_panel(), name="keys", ratio=3),
-                Layout(_events_panel(), name="events", ratio=2),
-            )
-            layout["body"]["bottom"].update(_requests_panel())
-        return layout
-
-    view = "overview"
-    paused = False
-    views = {"1": "overview", "2": "keys", "3": "events", "4": "routing"}
-    last = 0.0
-    try:
-        with Live(_build(view, paused), refresh_per_second=4, screen=True) as live:
-            while True:
-                now = time.time()
-                if not paused and now - last >= interval:
-                    live.update(_build(view, paused))
-                    last = now
-                ch = _read_key(0.2)
-                if ch is None:
-                    continue
-                if ch in ("q", "\x1b"):  # q or ESC
-                    break
-                elif ch == "p":
-                    paused = not paused
-                    live.update(_build(view, paused))
-                elif ch == "r":
-                    live.update(_build(view, paused))
-                    last = now
-                elif ch in views:
-                    view = views[ch]
-                    live.update(_build(view, paused))
-    except KeyboardInterrupt:
-        pass
-    finally:
-        ctx.close()
+    key = os.getenv("SYNCKEY_API_KEY")
+    if not key:
+        if not sys.stdin.isatty():
+            raise typer.BadParameter("Set SYNCKEY_API_KEY for non-interactive use.")
+        key = typer.prompt("Unified API key", hide_input=True)
+    if not url:
+        settings = Settings.load()
+        host = settings.host
+        if host in ("", "0.0.0.0", "::"):
+            host = "127.0.0.1"
+        url = f"http://{host}:{settings.port}"
+    with httpx.Client(base_url=url, headers={"Authorization": f"Bearer {key}"},
+                      timeout=2, trust_env=False) as client:
+        run(client, interval)
 
 
 @app.command()

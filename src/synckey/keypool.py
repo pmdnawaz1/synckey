@@ -74,7 +74,7 @@ class KeyPool:
             self._secrets[rec.id] = s
         return s
 
-    def candidates(self, provider: str, estimated_tokens: int = 0) -> list[Candidate]:
+    def candidates(self, provider: str, estimated_tokens: int = 0, *, advance: bool = True) -> list[Candidate]:
         records = self.db.list_keys(provider=provider, enabled_only=True)
         if not records:
             return []
@@ -84,7 +84,8 @@ class KeyPool:
             weighted.extend([r] * max(1, r.weight))
 
         start = self._cursor.get(provider, 0) % len(weighted)
-        self._cursor[provider] = start + 1
+        if advance:
+            self._cursor[provider] = start + 1
         rotated = weighted[start:] + weighted[:start]
 
         now = time.time()
@@ -103,6 +104,7 @@ class KeyPool:
                 continue
 
             bucket = self._buckets.for_key(r.id, r.rpm_limit, r.tpm_limit)
+            bucket.sync_observation(st.rpm_observed, st.observed_at)
             remaining = max(0.0, st.cooldown_until - now) if st.health == Health.COOLING else 0.0
             is_cooling = remaining > 0
             can_send = bucket.can_send(estimated_tokens)
@@ -130,6 +132,9 @@ class KeyPool:
 
         cooling.sort(key=lambda c: c.cooldown_remaining)
         return ready + throttled + cooling
+
+    def rpm(self, key_id: int) -> int:
+        return self._buckets.get(key_id).requests_last_minute()
 
     def on_success(self, key_id: int) -> None:
         self.states.set_live(key_id)

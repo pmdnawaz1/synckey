@@ -48,7 +48,7 @@ client.chat.completions.create(
 - **One OpenAI-compatible endpoint** — point any SDK at `http://localhost:8787/v1` and forget provider-specific auth.
 - **Automatic failover** — retries other keys/providers when one is rate-limited or down.
 - **Tier-aware fallback** — FRONTIER → HIGH → MID → LOW, never silently dropping quality below your floor.
-- **Deferred requests** — when every key is cooling, synckey queues the request and hands back a poll URL.
+- **Deferred requests** — opt in to queue background work when all keys are busy.
 - **Live dashboard** — `synckey dash` shows health, cooldowns, usage and cost in real time.
 - **Zero secret leakage** — only a SHA-256 hash of your unified key is stored; provider keys are sealed at rest.
 - **Bring your own provider** — any OpenAI-compatible endpoint can be added via `config.toml`.
@@ -214,6 +214,7 @@ response = llm.invoke("Hello!")
 | `/v1/models` | GET | Yes | List available models |
 | `/v1/usage` | GET | Yes | Token usage and transcription duration totals |
 | `/v1/events` | GET | Yes | Recent routing events |
+| `/v1/status` | GET | Yes | Live key health, RPM and recent traffic |
 | `/v1/requests/{id}` | GET | Yes | Poll deferred request status |
 | `/healthz` | GET | No | Health check |
 
@@ -251,10 +252,11 @@ from the upload. On upstreams with verbose JSON support, you can request
 
 JSON request bodies are limited to 8 MiB by default. Set
 `gateway.max_json_body_bytes` in `config.toml` to change the limit.
-When every eligible key is cooling, transcription requests and JSON
-requests with deferral disabled return HTTP 429 with `Retry-After` in
-seconds. With deferral enabled, JSON requests can still queue and return
-HTTP 202 with a polling hint.
+When capacity is exhausted, JSON requests wait up to `gateway.capacity_wait`
+seconds (default 30). If the next slot is too far away, the gateway returns
+429 with `Retry-After`. Transcription requests return 429 immediately.
+Successful JSON and streaming responses identify the routed model in
+`X-Synckey-Model`.
 
 ### POST /v1/chat/completions
 
@@ -295,7 +297,7 @@ HTTP 202 with a polling hint.
 }
 ```
 
-**Response (deferred/queued - 202):**
+**Response when queued with `X-Synckey-Defer: true` (202)**
 ```json
 {
   "id": "defer_abc123",
@@ -385,7 +387,7 @@ JSON response, ready to use.
                     │               ▼                 │
                     │  ┌─────────────────────────┐    │
                     │  │  5. Deferred Queue      │    │
-                    │  │  - 202 + poll           │    │
+                    │  │  - opt-in 202 + poll    │    │
                     │  │  - auto-retry           │    │
                     │  └─────────────────────────┘    │
                     └──────────────────────┬──────────┘
@@ -416,17 +418,45 @@ JSON response, ready to use.
 | **Disk** | SQLite DB (~1MB per 10K requests) | Configurable TTL |
 | **Latency Overhead** | 2-5ms | Adds ~10ms at 100 concurrent |
 
-synckey is designed for **minimal footprint**. The gateway is single-process async by default (uvicorn with 1 worker), which handles hundreds of concurrent requests. For CPU-bound throughput you can add workers:
-
-```bash
-synckey serve --foreground --workers 4   # 4 uvicorn worker processes
-```
-
-> **Note:** each worker keeps its own in-memory key pool, so per-key rate
-> limits apply *per worker* (4 workers × 60 RPM cap ≈ 240 RPM total). Durable
-> health state (cooling/dead keys) is still shared via SQLite.
+SyncKey runs a single asynchronous worker. Keep one gateway process per database.
+Each process maintains its own rate limits and key health, and starting another
+worker can cause a queued request to run twice. Both foreground and background
+modes reject worker counts other than one.
 
 ---
+
+## History retention
+
+To keep 90 days of history, set `history_days = 90` under `[gateway]` and restart.
+Cleanup permanently deletes older usage, event and routing records in small
+batches at startup and hourly. Back up the database first if you need these
+records. Totals reflect retained history. Keys and deferred jobs are unaffected.
+The default of zero disables cleanup. SQLite can reuse freed space without
+shrinking the database file.
+
+## Request limits
+
+SyncKey estimates text and tool definitions from their JSON size and budgets
+1,024 tokens per image content part. This is an estimate. Provider accounting
+can vary with image dimensions and detail. The gateway still applies the raw
+body size limit to the full upload.
+
+Custom providers can set `max_request_tokens`, `request_limit_note` and
+`strip_assistant_reasoning`. After a 429, SyncKey reuses the observed RPM
+for up to 24 hours, starting at 80% and relaxing after successful requests.
+A configured RPM limit remains the ceiling.
+
+## Live routing updates
+
+The gateway checks defaults, aliases, routing preferences, tier overrides and
+prices every two seconds. Restart after changing gateway, queue or provider
+configuration. If a reload fails, the last working settings stay active.
+
+The gateway refreshes models every 45 minutes and when the enabled key list
+changes. Run `synckey models --refresh` for a manual update. A failed or empty
+provider response keeps that provider’s previous models. Check `synckey dash`
+or the authenticated `/v1/status` fields `index_age_seconds`, `model_refresh_errors`
+and `settings_error` for freshness and failures.
 
 ## Smart Routing
 
@@ -454,7 +484,11 @@ LOW:      gemma-2b, llama-3.2-1b
 
 ### Deferred Requests (Queue)
 
-When **every** key is rate-limited, synckey queues the request instead of failing:
+**Migration from v0.2.3** — Background clients that relied on automatic queueing must add
+`-H 'X-Synckey-Defer: true'` or `-H 'Prefer: respond-async'` to non-streaming JSON
+requests. Leave `[deferred].enabled` on. Existing job IDs still use the same polling URL.
+A ready key serves the request immediately. When busy, the gateway returns
+202 with a job ID, or 429 if the queue is full. Streams never queue.
 
 ```json
 {
@@ -503,7 +537,7 @@ synckey config set-default mid
 ## Live Dashboard
 
 ```bash
-synckey dash
+synckey dash  # prompts for the unified key unless SYNCKEY_API_KEY is set
 ```
 
 ```
@@ -554,7 +588,6 @@ synckey setup --force              # regenerate unified key
 synckey serve                      # detach once listening; logs to ~/.synckey/gateway.log
 synckey serve --foreground         # keep in foreground (Ctrl+C to stop)
 synckey serve --port 9000          # custom port
-synckey serve --foreground --workers 4  # multi-process (foreground only; see Resource Usage)
 synckey stop                       # stop the background gateway
 
 # Key management
@@ -626,6 +659,8 @@ Config file: `~/.synckey/config.toml`
 [gateway]
 host = "127.0.0.1"
 port = 8787
+history_days = 0    # 0 keeps history indefinitely
+capacity_wait = 30  # seconds, 0 returns immediately when busy
 request_timeout = 120
 max_connections = 600
 max_json_body_bytes = 8388608
@@ -780,7 +815,7 @@ nssm start synckey
 |-------|--------|
 | Server reboot | PM2/systemd auto-starts synckey |
 | Crash (OOM, segfault) | Auto-restart after 10s delay |
-| All keys cooling | synckey returns 202 + poll URL (no crash) |
+| All keys cooling | Brief wait or 429 with Retry-After. Opt-in requests can queue. |
 | Manual stop (no supervisor) | `synckey stop` (kills the `--background` process) |
 
 ### Expose on Domain
@@ -836,7 +871,7 @@ ai.example.com {
 - Ensure synckey is running: `synckey serve`
 - Check if port is in use: `netstat -an | grep 8787`
 
-### All requests returning 202 queued
+### Requests returning 429 or queued 202
 - Keys may be in cooldown: `synckey status`
 - Check events: `synckey events`
 

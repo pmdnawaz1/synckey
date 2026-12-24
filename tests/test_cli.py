@@ -1,6 +1,8 @@
 import subprocess
 from pathlib import Path
 
+import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from synckey.cli import app
@@ -219,3 +221,28 @@ def test_serve_detaches_by_default(synckey_home, monkeypatch):
     assert r.exit_code == 0, r.output
     assert "running in background" in r.output
     assert (Path(synckey_home) / "gateway.pid").read_text().strip() == "4242"
+
+
+@pytest.mark.parametrize("mode", ["--foreground", "--background"], ids=["foreground", "background"])
+@pytest.mark.parametrize("workers", ["0", "-1", "2"], ids=["zero", "negative", "multiple"])
+def test_serve_rejects_invalid_workers_before_setup(synckey_home, mode, workers):
+    result = runner.invoke(app, ["serve", mode, "--workers", workers])
+
+    assert result.exit_code == 2, result.output
+    # Rich styles option names and numbers separately on GitHub Actions.
+    assert "Use --workers 1" in Text.from_ansi(result.output).plain
+    assert not (synckey_home / "synckey.db").exists()
+    assert not (synckey_home / "gateway.pid").exists()
+
+
+def test_serve_explicit_single_worker(ctx, monkeypatch):
+    from unittest.mock import Mock
+
+    run = Mock()
+    monkeypatch.setattr("uvicorn.run", run)
+    monkeypatch.setattr("synckey.cli._port_in_use", lambda *_: False)
+    result = runner.invoke(app, ["serve", "--foreground", "--workers", "1"])
+    assert result.exit_code == 0, result.output
+    run.assert_called_once()
+    assert run.call_args.kwargs["workers"] == 1
+    run.call_args.args[0].state.ctx.close()
