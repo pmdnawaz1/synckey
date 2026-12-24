@@ -49,7 +49,7 @@ from .refresh import Refresh
 from .request_body import BodyTooLarge, InvalidBody, read_body
 from .router import Resolution
 from .state import Health
-from .tiers import TIER_BY_NAME, cost_usd, model_tier
+from .tiers import TIER_BY_NAME, model_tier
 from .usage import UsageWriter
 
 
@@ -96,7 +96,9 @@ def plan_attempts(
         prov = ctx.providers.get(pid)
         if not prov:
             continue
-        for cand in ctx.pool.candidates(pid, estimated_tokens):
+        candidates = ctx.pool.candidates(pid, estimated_tokens)
+        candidates.sort(key=lambda c: resolution.bare_model not in ctx.router.key_models.get(c.key_id, ()))
+        for cand in candidates:
             attempts.append(Attempt(pid, prov, cand.key_id, cand.secret, cand))
     # ready (bucket has space) before throttled before cooling
     attempts.sort(key=lambda a: (a.candidate.cooling, not a.candidate.ready))
@@ -140,6 +142,7 @@ def build_tier_alt_attempts(
         cands = [c for c in ctx.pool.candidates(alt_pid, estimated_tokens) if c.ready]
         if not cands:
             continue
+        cands.sort(key=lambda c: alt_model not in ctx.router.key_models.get(c.key_id, ()))
         ctx.db.record_event(
             type="tier_fallback",
             provider=alt_pid,
@@ -427,6 +430,8 @@ async def forward(
     if provider_hint is not None and not isinstance(provider_hint, str):
         return err("'provider' must be a string.", "invalid_request_error", 400)
     model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        return err("Model must be a string.", "invalid_request_error", 400)
     if ops.current.get() is not None:
         ops.current.get()["requested_model"] = model
 
@@ -669,19 +674,13 @@ def defer_request(
     )
     eta_seconds = estimate_eta(ctx, providers)
     retry_after = max(1, math.ceil(eta_seconds))
-    if ctx.db.count_deferred("queued") >= ctx.settings.deferred_max_queue:
-        return err(
-            "Deferred queue is full; try again shortly.", "queue_full", 429,
-            retry_after=retry_after,
-        )
 
     body.pop("stream", None)
     body.pop("stream_options", None)
     rid = new_request_id()
     trace = ops.current.get()
-    if trace:
-        trace["job"] = rid
-    ctx.db.create_deferred(
+    accepted = ctx.db.create_deferred(
+        max_queue=ctx.settings.deferred_max_queue,
         owner=trace["owner"] if trace else 0,
         id=rid,
         path=path,
@@ -691,6 +690,10 @@ def defer_request(
         floor=floor,
         eta=time.time() + eta_seconds,
     )
+    if not accepted:
+        return err("Deferred queue is full, try again shortly.", "queue_full", 429, retry_after=retry_after)
+    if trace:
+        trace["job"] = rid
     ctx.db.record_event(
         type="deferred",
         model=resolution.bare_model,
@@ -748,12 +751,12 @@ async def _run_deferred_job(ctx: Context, client, writer, row) -> None:
     except Exception as exc:
         logging.getLogger(__name__).warning("Job %s failed: %s", rid, type(exc).__name__)
         if row["failures"] >= 4:
-            ctx.db.fail_deferred(rid, 502, "Retry limit exceeded")
+            ctx.db.fail_deferred(rid, 502, "Retry limit exceeded", row["attempts"]+1)
         else:
             with ctx.db.conn:
                 ctx.db.conn.execute(
-                    "UPDATE deferred SET status='queued', failures=failures+1, eta=? WHERE id=?",
-                    (time.time() + 2 ** row["failures"], rid),
+                    "UPDATE deferred SET status='queued', failures=failures+1, eta=? WHERE id=? AND attempts=?",
+                    (time.time() + 2 ** row["failures"], rid, row["attempts"]+1),
                 )
     finally:
         saved = ctx.db.get_deferred(rid)
@@ -777,12 +780,13 @@ async def _dispatch_job(ctx, client, writer, row):
         allow_stream=False, defer_when_no_capacity=True,
     )
     if resp is None:
-        ctx.db.requeue_deferred(rid, time.time() + estimate_eta(ctx, resolution.providers))
+        delay = max(1, estimate_eta(ctx, resolution.providers))
+        ctx.db.requeue_deferred(rid, time.time() + delay, row["attempts"]+1)
         return
     if resp.status_code >= 400:
-        ctx.db.fail_deferred(rid, resp.status_code, bytes(resp.body).decode("utf-8", "replace"))
+        ctx.db.fail_deferred(rid, resp.status_code, bytes(resp.body).decode("utf-8", "replace"), row["attempts"]+1)
         return
-    ctx.db.complete_deferred(rid, resp.status_code, bytes(resp.body))
+    ctx.db.complete_deferred(rid, resp.status_code, bytes(resp.body), row["attempts"]+1)
 
 
 def extract_usage(content: bytes) -> tuple[int, int, int]:

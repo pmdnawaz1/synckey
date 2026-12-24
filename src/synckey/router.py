@@ -83,6 +83,7 @@ class Router:
         self._tier_index: dict[int, list[str]] = {}  # tier -> [model_ids in index]
         self._unavailable: set[tuple[str, str]] = set()  # (provider, model) known 404s
         self._index_built_at: float = 0.0
+        self.key_models = {}
         self.refresh_errors: list[str] = []
         self._refresh_lock = asyncio.Lock()
         self._aliases: dict[str, str] = {}
@@ -112,6 +113,7 @@ class Router:
         try:
             data = json.loads(raw)
             self._index = {m: set(ps) for m, ps in data.get("index", {}).items()}
+            self.key_models = {int(k): set(v) for k, v in data.get("keys", {}).items()}
             self._index_built_at = data.get("built_at", 0.0)
             self._rebuild_tier_index()
         except (ValueError, KeyError):
@@ -123,6 +125,7 @@ class Router:
             json.dumps(
                 {
                     "built_at": self._index_built_at,
+                    "keys": {k: sorted(v) for k, v in self.key_models.items()},
                     "index": {m: sorted(ps) for m, ps in self._index.items()},
                 }
             ),
@@ -161,6 +164,7 @@ class Router:
         discovered: dict[str, list[str]] = {}
         gate = asyncio.Semaphore(8)
         failed = set()
+        capabilities = {}
 
         async def fetch(pid, secret):
             async with gate:
@@ -174,9 +178,15 @@ class Router:
                 keys = secret_for(pid)
             except RuntimeError:
                 keys = []
+            ids = list(keys) if isinstance(keys, dict) else []
+            if isinstance(keys, dict):
+                keys = list(keys.values())
             if not isinstance(keys, list):
                 keys = [keys]
             results = await asyncio.gather(*(fetch(pid, secret) for secret in keys or [None]))
+            for kid, models in zip(ids, results):
+                if models:
+                    capabilities[kid] = set(models)
             if not all(results):
                 failed.add(pid)
             discovered[pid] = sorted({model for models in results for model in models})
@@ -188,6 +198,7 @@ class Router:
                 index.setdefault(model, set()).add(pid)
         # A manual refresh may have completed while provider requests were in flight.
         self.reload_cached_index()
+        self.key_models = capabilities
         self.refresh_errors = sorted(failed)
         for model, providers in self._index.items():
             retained = providers & failed

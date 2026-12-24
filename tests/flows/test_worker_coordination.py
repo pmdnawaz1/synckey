@@ -61,3 +61,20 @@ async def test_discovery_combines_models_from_each_enabled_key(ctx, monkeypatch)
     monkeypatch.setattr(ctx.router, "_fetch_models", fetch)
     await ctx.router.refresh_index(ctx.discovery_keys)
     assert set(ctx.router.index) == {"first", "second", "common"}
+    from synckey.server import plan_attempts
+    route = ctx.router.resolve("second")
+    assert plan_attempts(ctx, route, None)[0].secret == "second"
+
+
+def test_expired_claim_cannot_overwrite_a_new_result(ctx):
+    db = ctx.db
+    db.create_deferred(id="job", path="/completions", model="m", body="{}",
+                       provider_hint=None, floor=None, eta=None)
+    assert db.set_deferred_running("job", 0, 0)
+    assert db.reset_running_deferred() == 1
+    assert db.set_deferred_running("job", 60, 1)
+    db.complete_deferred("job", 200, b"new", 2)
+    db.requeue_deferred("job", time.time(), 1)
+    db.complete_deferred("job", 200, b"stale", 1)
+    row = db.get_deferred("job")
+    assert row["status"] == "done" and row["response"] == b"new"

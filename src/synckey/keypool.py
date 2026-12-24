@@ -156,6 +156,8 @@ class KeyPool:
     def reserve(self, key_id, tokens):
         bucket = self._buckets.get(key_id)
         if not self.shared:
+            if not self.db.conn.execute("SELECT 1 FROM keys WHERE id=? AND enabled=1", (key_id,)).fetchone():
+                return False
             if not bucket.can_send(tokens):
                 return False
             bucket.consume(tokens)
@@ -188,7 +190,12 @@ class KeyPool:
     def on_rate_limit(self, key_id: int, retry_after: float | None, rpm_at_429: float | None = None) -> None:
         cooldown = retry_after if retry_after and retry_after > 0 else self.default_cooldown
         self.states.set_cooling(key_id, time.time() + cooldown, rpm_observed=rpm_at_429)
-        self._buckets.get(key_id).on_rate_limit(retry_after, rpm_at_429)
+        bucket = self._buckets.get(key_id)
+        bucket.on_rate_limit(retry_after, rpm_at_429)
+        if self.shared:
+            with self.db.conn:
+                self.db.conn.execute("UPDATE reservations SET remaining=0, ts=?, rpm=? WHERE key_id=?",
+                                     (time.time(), bucket.rpm_cap, key_id))
 
     def on_dead(self, key_id: int, reason: str) -> None:
         self.states.set_dead(key_id, reason)

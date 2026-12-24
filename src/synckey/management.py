@@ -107,10 +107,13 @@ def install_routes(app, ctx):
         if not authorized(ctx, request):
             return unauthorized()
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
             if action == "cancel":
                 result = conn.execute("UPDATE deferred SET status='error', status_code=409, error='Cancelled', "
                                       "completed_at=? WHERE id=? AND status='queued'", (time.time(), job))
             elif action == "retry" and ctx.settings.deferred_enabled:
+                if ctx.db.count_deferred("queued") >= ctx.settings.deferred_max_queue:
+                    return err("Queue full", "queue_full", 429, retry_after=1)
                 result = conn.execute("UPDATE deferred SET status='queued', failures=0, completed_at=NULL, "
                                       "status_code=NULL, error=NULL, created_at=?, eta=NULL WHERE id=? "
                                       "AND status='error'", (time.time(), job))

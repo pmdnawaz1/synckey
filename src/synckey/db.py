@@ -381,13 +381,18 @@ class Database:
         floor: int | None,
         eta: float | None,
         owner: int = 0,
-    ) -> None:
-        self.conn.execute(
-            "INSERT INTO deferred(id, created_at, status, path, body, model, "
-            "provider_hint, floor, eta, owner) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (id, time.time(), "queued", path, body, model, provider_hint, floor, eta, owner),
-        )
-        self.conn.commit()
+        max_queue: int | None = None,
+    ) -> bool:
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if max_queue is not None and self.count_deferred("queued") >= max_queue:
+                return False
+            self.conn.execute(
+                "INSERT INTO deferred(id, created_at, status, path, body, model, "
+                "provider_hint, floor, eta, owner) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (id, time.time(), "queued", path, body, model, provider_hint, floor, eta, owner),
+            )
+            return True
 
     def get_deferred(self, id: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM deferred WHERE id=?", (id,)).fetchone()
@@ -420,25 +425,25 @@ class Database:
                 (time.time() + lease, id, generation, generation),
             ).rowcount)
 
-    def requeue_deferred(self, id: str, eta: float | None) -> None:
+    def requeue_deferred(self, id: str, eta: float | None, generation=None) -> None:
         self.conn.execute(
-            "UPDATE deferred SET status='queued', eta=? WHERE id=?", (eta, id)
+            "UPDATE deferred SET status='queued', eta=? WHERE id=? AND (? IS NULL OR attempts=?)", (eta, id, generation, generation)
         )
         self.conn.commit()
 
-    def complete_deferred(self, id: str, status_code: int, response: bytes) -> None:
+    def complete_deferred(self, id: str, status_code: int, response: bytes, generation=None) -> None:
         self.conn.execute(
             "UPDATE deferred SET status='done', status_code=?, response=?, completed_at=? "
-            "WHERE id=?",
-            (status_code, response, time.time(), id),
+            "WHERE id=? AND (? IS NULL OR attempts=?)",
+            (status_code, response, time.time(), id, generation, generation),
         )
         self.conn.commit()
 
-    def fail_deferred(self, id: str, status_code: int, error: str) -> None:
+    def fail_deferred(self, id: str, status_code: int, error: str, generation=None) -> None:
         self.conn.execute(
             "UPDATE deferred SET status='error', status_code=?, error=?, completed_at=? "
-            "WHERE id=?",
-            (status_code, error[:500], time.time(), id),
+            "WHERE id=? AND (? IS NULL OR attempts=?)",
+            (status_code, error[:500], time.time(), id, generation, generation),
         )
         self.conn.commit()
 
@@ -454,11 +459,19 @@ class Database:
     def purge_deferred(self, ttl: float, max_queue_age: float) -> int:
         """Delete finished jobs older than `ttl` and queued jobs stuck past `max_queue_age`."""
         now = time.time()
-        cur = self.conn.execute(
-            "DELETE FROM deferred WHERE "
-            "(status IN ('done','error') AND completed_at IS NOT NULL AND completed_at < ?) "
-            "OR (status='queued' AND created_at < ?)",
-            (now - ttl, now - max_queue_age),
-        )
-        self.conn.commit()
-        return cur.rowcount
+        with self.conn:
+            # Keep all results available until the last item has finished.
+            self.conn.execute(
+                "UPDATE deferred SET status='error', error='Queue time expired', "
+                "status_code=408, completed_at=? WHERE batch IS NOT NULL "
+                "AND status='queued' AND created_at<?", (now, now-max_queue_age)
+            )
+            cur = self.conn.execute(
+                "DELETE FROM deferred WHERE (batch IS NULL AND ("
+                "(status IN ('done','error') AND completed_at < ?) OR "
+                "(status='queued' AND created_at < ?))) OR batch IN "
+                "(SELECT batch FROM deferred WHERE batch IS NOT NULL GROUP BY batch "
+                "HAVING count(*)=count(completed_at) AND max(completed_at)<?)",
+                (now-ttl, now-max_queue_age, now-ttl),
+            )
+            return cur.rowcount
