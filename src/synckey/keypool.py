@@ -65,6 +65,7 @@ class KeyPool:
         self.default_cooldown = default_cooldown
         self._secrets: dict[int, str] = {}
         self._buckets = BucketRegistry()
+        self.shared = False
         self._cursor: dict[str, int] = {}
 
     def _secret(self, rec: KeyRecord) -> str:
@@ -105,6 +106,8 @@ class KeyPool:
 
             bucket = self._buckets.for_key(r.id, r.rpm_limit, r.tpm_limit)
             bucket.sync_observation(st.rpm_observed, st.observed_at)
+            if self.shared:
+                self._restore(r.id, bucket)
             remaining = max(0.0, st.cooldown_until - now) if st.health == Health.COOLING else 0.0
             is_cooling = remaining > 0
             can_send = bucket.can_send(estimated_tokens)
@@ -134,16 +137,65 @@ class KeyPool:
         return ready + throttled + cooling
 
     def rpm(self, key_id: int) -> int:
+        if self.shared:
+            return self.db.conn.execute(
+                "SELECT COUNT(*) FROM emissions WHERE key_id=? AND ts>?", (key_id, time.time()-60)
+            ).fetchone()[0]
         return self._buckets.get(key_id).requests_last_minute()
 
+    def _restore(self, key_id, bucket):
+        row = self.db.conn.execute("SELECT * FROM reservations WHERE key_id=?", (key_id,)).fetchone()
+        if row:
+            elapsed = max(0, time.time() - row["ts"])
+            if bucket.rpm_cap and row["rpm"]:
+                bucket._req_tokens = min(max(1, bucket.rpm_cap), row["remaining"] + elapsed * bucket.rpm_cap / 60)
+            if bucket.tpm_cap and row["tpm"]:
+                bucket._tok_tokens = min(bucket.tpm_cap, row["tokens"] + elapsed * bucket.tpm_cap / 60)
+            bucket._last_refill = time.monotonic()
+
+    def reserve(self, key_id, tokens):
+        bucket = self._buckets.get(key_id)
+        if not self.shared:
+            if not self.db.conn.execute("SELECT 1 FROM keys WHERE id=? AND enabled=1", (key_id,)).fetchone():
+                return False
+            if not bucket.can_send(tokens):
+                return False
+            bucket.consume(tokens)
+            return True
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT enabled, rpm_limit, tpm_limit FROM keys WHERE id=?", (key_id,)).fetchone()
+            state = self.states.get(key_id)
+            if not row or not row["enabled"] or not state.is_available():
+                return False
+            bucket = self._buckets.for_key(key_id, row["rpm_limit"], row["tpm_limit"])
+            bucket.sync_observation(state.rpm_observed, state.observed_at)
+            self._restore(key_id, bucket)
+            if not bucket.can_send(tokens):
+                return False
+            bucket.consume(tokens)
+            now = time.time()
+            conn.execute("INSERT OR REPLACE INTO reservations VALUES(?,?,?,?,?,?)",
+                         (key_id, now, bucket._req_tokens, bucket._tok_tokens, bucket.rpm_cap, bucket.tpm_cap))
+            conn.execute("DELETE FROM emissions WHERE ts<=?", (now-60,))
+            conn.execute("INSERT INTO emissions VALUES(?,?)", (key_id, now))
+            return True
+
     def on_success(self, key_id: int) -> None:
-        self.states.set_live(key_id)
+        if self.states.get(key_id).is_available():
+            self.states.set_live(key_id)
         self._buckets.get(key_id).on_success()
 
     def on_rate_limit(self, key_id: int, retry_after: float | None, rpm_at_429: float | None = None) -> None:
         cooldown = retry_after if retry_after and retry_after > 0 else self.default_cooldown
         self.states.set_cooling(key_id, time.time() + cooldown, rpm_observed=rpm_at_429)
-        self._buckets.get(key_id).on_rate_limit(retry_after, rpm_at_429)
+        bucket = self._buckets.get(key_id)
+        bucket.on_rate_limit(retry_after, rpm_at_429)
+        if self.shared:
+            with self.db.conn:
+                self.db.conn.execute("UPDATE reservations SET remaining=0, ts=?, rpm=? WHERE key_id=?",
+                                     (time.time(), bucket.rpm_cap, key_id))
 
     def on_dead(self, key_id: int, reason: str) -> None:
         self.states.set_dead(key_id, reason)

@@ -10,6 +10,7 @@ from rich.layout import Layout
 from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from . import __version__
 from .state import Health
@@ -74,6 +75,16 @@ def run(client, interval):
 
     data = {}
     failure = ""
+    selected = 0
+    pending = None
+    message = ""
+
+    def rows():
+        if view == "keys":
+            return data.get("keys", []) + data.get("disabled", [])
+        if view == "queue":
+            return data.get("jobs", [])
+        return []
 
     def refresh():
         nonlocal data, failure
@@ -112,22 +123,46 @@ def run(client, interval):
         )
 
     def _legend() -> Panel:
-        hint = (
-            "[bold]1[/] overview   [bold]2[/] keys   [bold]3[/] events   "
-            "[bold]4[/] routing   [bold]p[/] pause   [bold]r[/] refresh   [bold]q[/] quit"
-            if interactive
-            else "Ctrl+C to exit  ·  (interactive keys unavailable in this terminal)"
-        )
-        return Panel(hint, style="dim")
+        if not interactive:
+            return Panel("Ctrl+C to exit")
+        hint = "1 overview  2 keys  3 events  4 routes  5 queue  6 providers  p pause  r refresh  q quit"
+        action = {"keys": "j/k select · e enable · d disable",
+                  "queue": "j/k select · c cancel · t retry"}.get(view, "")
+        if pending:
+            action = f"Confirm {pending[2]} {pending[1]}? y yes · n no"
+        return Panel(Text(hint + "\n" + (message or action)))
+
+    def _queue_panel():
+        table = Table("Job", "Model", "Status", "ETA", "Attempts", expand=True, box=None)
+        for i, job in enumerate(data.get("jobs", [])):
+            eta = max(0, int((job["eta"] or 0) - time.time()))
+            label = job["item"] or job["id"][:14]
+            table.add_row(Text(label), Text(job["model"] or ""), job["status"],
+                          f"{eta}s" if job["status"] == "queued" else "—", str(job["attempts"]),
+                          style="reverse" if i == selected else None)
+        return Panel(table, title="Deferred and batch jobs · most recent 30")
+
+    def _providers_panel():
+        table = Table("Provider", "Live", "Cooling", "Dead", "Requests", "Mean ms", "Errors",
+                      expand=True, box=None)
+        stats = data.get("provider_stats", {})
+        for name in sorted(set(stats) | {k["provider"] for k in data["keys"]}):
+            summary = stats.get(name, {})
+            states = [k["health"] for k in data["keys"] if k["provider"] == name]
+            table.add_row(Text(name), *(str(states.count(h.name)) for h in Health),
+                          str(summary.get("requests", 0)), str(round(summary.get("latency") or 0)),
+                          f"{summary.get('error_rate', 0):.1%}")
+        return Panel(table, title="Provider health · last 1,000 attempts")
 
     def _keys_panel() -> Panel:
         t = Table(show_header=True, header_style="bold", expand=True, box=None)
         for col in ("#", "provider", "health", "rpm", "reqs", "cost"):
             t.add_column(col)
-        for k in data["keys"]:
-            ht = health_text(Health[k["health"]], k["cooldown"])
-            t.add_row(str(k["id"]), k["provider"], ht, str(k["rpm"]),
-                      str(k.get("requests", 0)), fmt_cost(k.get("cost")))
+        for i, k in enumerate(data["keys"] + data.get("disabled", [])):
+            ht = health_text(Health[k["health"]], k["cooldown"]) if "health" in k else Text("DISABLED")
+            t.add_row(str(k["id"]), Text(k["provider"]), ht, str(k.get("rpm", 0)),
+                      str(k.get("requests", 0)), fmt_cost(k.get("cost")),
+                      style="reverse" if view == "keys" and i == selected else None)
         return Panel(t, title="Keys")
 
     def _events_panel() -> Panel:
@@ -194,7 +229,7 @@ def run(client, interval):
         layout.split_column(
             Layout(name="header", size=3),
             Layout(name="body"),
-            Layout(name="legend", size=3),
+            Layout(name="legend", size=4),
         )
         layout["header"].update(_header(view, paused))
         layout["legend"].update(_legend())
@@ -203,6 +238,10 @@ def run(client, interval):
                 Layout(_keys_panel(), name="keys", ratio=2),
                 Layout(_requests_panel(), name="requests", ratio=1),
             )
+        elif view == "queue":
+            layout["body"].update(_queue_panel())
+        elif view == "providers":
+            layout["body"].update(_providers_panel())
         elif view == "events":
             layout["body"].update(_events_panel())
         elif view == "routing":
@@ -218,22 +257,42 @@ def run(client, interval):
 
     view = "overview"
     paused = False
-    views = {"1": "overview", "2": "keys", "3": "events", "4": "routing"}
+    views = {"1": "overview", "2": "keys", "3": "events", "4": "routing", "5": "queue", "6": "providers"}
     refresh()
     last = time.monotonic()
     try:
         with keyboard(), Live(_build(view, paused), refresh_per_second=4, screen=True) as live:
             while True:
                 now = time.monotonic()
-                if not paused and now - last >= interval:
+                if not paused and not pending and now - last >= interval:
                     refresh()
                     live.update(_build(view, paused))
                     last = time.monotonic()
                 ch = _read_key(0.2)
                 if ch is None:
                     continue
+                message = ""
                 if ch in ("q", "\x1b"):  # q or ESC
                     break
+                elif pending:
+                    resource, identifier, action = pending
+                    pending = None
+                    if ch == "y":
+                        try:
+                            client.post(f"/v1/admin/{resource}/{identifier}/{action}").raise_for_status()
+                            message = f"{action} succeeded"
+                        except httpx.HTTPError:
+                            message = "Action failed. Refresh and check the current state."
+                        refresh()
+                    live.update(_build(view, paused))
+                elif rows() and ch in ("j", "k"):
+                    selected = (selected + (1 if ch == "j" else -1)) % len(rows())
+                    live.update(_build(view, paused))
+                elif rows() and not failure and ch in ("e", "d", "c", "t"):
+                    actions = {"e": "enable", "d": "disable"} if view == "keys" else {"c": "cancel", "t": "retry"}
+                    if ch in actions and selected < len(rows()):
+                        pending = ("keys" if view == "keys" else "jobs", rows()[selected]["id"], actions[ch])
+                        live.update(_build(view, paused))
                 elif ch == "p":
                     paused = not paused
                     live.update(_build(view, paused))
@@ -242,6 +301,7 @@ def run(client, interval):
                     live.update(_build(view, paused))
                     last = time.monotonic()
                 elif ch in views:
+                    selected = 0
                     view = views[ch]
                     live.update(_build(view, paused))
     except KeyboardInterrupt:

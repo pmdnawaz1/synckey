@@ -88,7 +88,15 @@ class StateStore:
             if "observed_at" not in columns:
                 self._conn.execute("ALTER TABLE key_state ADD COLUMN observed_at REAL NOT NULL DEFAULT 0")
                 self._conn.execute("UPDATE key_state SET observed_at=updated_at WHERE rpm_observed IS NOT NULL")
-        self._load()
+        self._version = None
+        self.sync()
+
+    def sync(self):
+        # SQLite changes this counter only for commits from other connections.
+        version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+        if version != self._version:
+            self._load()
+            self._version = version
 
     def _load(self) -> None:
         now = time.time()
@@ -127,10 +135,14 @@ class StateStore:
         self._conn.commit()
 
     def get(self, key_id: int) -> KeyState:
+        self.sync()
         return self._mem.get(key_id, KeyState())
 
     def set_cooling(self, key_id: int, until: float, rpm_observed: float | None = None) -> None:
-        st = self._mem.get(key_id, KeyState())
+        st = self.get(key_id)
+        if st.health == Health.DEAD:
+            return
+        until = max(until, st.cooldown_until)
         st.health = Health.COOLING
         st.cooldown_until = until
         if rpm_observed is not None:
@@ -140,14 +152,14 @@ class StateStore:
         self._persist(key_id)
 
     def set_dead(self, key_id: int, reason: str) -> None:
-        st = self._mem.get(key_id, KeyState())
+        st = self.get(key_id)
         st.health = Health.DEAD
         st.dead_reason = reason
         self._mem[key_id] = st
         self._persist(key_id)
 
     def set_live(self, key_id: int) -> None:
-        st = self._mem.get(key_id, KeyState())
+        st = self.get(key_id)
         if st.health != Health.LIVE:
             st.health = Health.LIVE
             st.cooldown_until = 0.0
@@ -155,6 +167,7 @@ class StateStore:
             self._persist(key_id)
 
     def all(self) -> dict[int, KeyState]:
+        self.sync()
         return dict(self._mem)
 
     def counts(self, key_ids) -> tuple[int, int, int]:

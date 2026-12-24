@@ -20,8 +20,8 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-import hmac
 import json
+import logging
 import math
 import time
 from contextlib import asynccontextmanager
@@ -38,16 +38,18 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from . import __version__
 from .audio import transcriptions
 from .context import Context
-from .db import Database, sha256
+from .db import Database
+from . import operations as ops
 from .history import dashboard_rows, maintain_history, read_history
 from .deferred import estimate_eta, new_request_id
 from .keypool import parse_retry_after, Candidate
+from .policy import ordered, charge, provider_stats
 from .providers import Provider
 from .refresh import Refresh
 from .request_body import BodyTooLarge, InvalidBody, read_body
 from .router import Resolution
 from .state import Health
-from .tiers import TIER_BY_NAME, cost_usd, model_tier
+from .tiers import TIER_BY_NAME, model_tier
 from .usage import UsageWriter
 
 
@@ -86,7 +88,7 @@ def estimate_tokens(body: dict) -> int:
 def plan_attempts(
     ctx: Context, resolution: Resolution, max_retries: int | None, estimated_tokens: int = 0
 ) -> list[Attempt]:
-    providers = resolution.providers
+    providers = ordered(ctx, resolution.bare_model, resolution.providers)
     if not ctx.settings.cross_provider_fallback:
         providers = providers[:1]
     attempts: list[Attempt] = []
@@ -94,7 +96,9 @@ def plan_attempts(
         prov = ctx.providers.get(pid)
         if not prov:
             continue
-        for cand in ctx.pool.candidates(pid, estimated_tokens):
+        candidates = ctx.pool.candidates(pid, estimated_tokens)
+        candidates.sort(key=lambda c: resolution.bare_model not in ctx.router.key_models.get(c.key_id, ()))
+        for cand in candidates:
             attempts.append(Attempt(pid, prov, cand.key_id, cand.secret, cand))
     # ready (bucket has space) before throttled before cooling
     attempts.sort(key=lambda a: (a.candidate.cooling, not a.candidate.ready))
@@ -138,6 +142,7 @@ def build_tier_alt_attempts(
         cands = [c for c in ctx.pool.candidates(alt_pid, estimated_tokens) if c.ready]
         if not cands:
             continue
+        cands.sort(key=lambda c: alt_model not in ctx.router.key_models.get(c.key_id, ()))
         ctx.db.record_event(
             type="tier_fallback",
             provider=alt_pid,
@@ -168,12 +173,7 @@ def _record_routing_chain(ctx: Context, attempts: list[Attempt], attempt: Attemp
 
 
 def authorized(ctx: Context, request: Request) -> bool:
-    expected = ctx.unified_key_hash()
-    if not expected:
-        return False
-    header = request.headers.get("authorization", "")
-    token = header[7:].strip() if header[:7].lower() == "bearer " else header.strip()
-    return bool(token) and hmac.compare_digest(sha256(token), expected)
+    return ops.authenticate(ctx, request)
 
 
 def unauthorized() -> JSONResponse:
@@ -209,6 +209,8 @@ async def lifespan(app: FastAPI):
     app.state.writer.start()
     app.state.refresh = Refresh(ctx)
     tasks = [asyncio.create_task(app.state.refresh.run())]
+    if s.live_prices:
+        tasks.append(asyncio.create_task(app.state.refresh.prices()))
     if s.history_days:
         tasks.append(asyncio.create_task(maintain_history(ctx.db.path, s.history_days)))
     app.state.worker_task = None
@@ -233,12 +235,22 @@ async def lifespan(app: FastAPI):
             ctx.close()
 
 
+def create_worker_app():
+    app = create_app()
+    app.state.ctx.pool.shared = True
+    return app
+
+
 def create_app(ctx: Context | None = None) -> FastAPI:
     owns_ctx = ctx is None
     ctx = ctx or Context()
     app = FastAPI(title="synckey gateway", version=__version__, lifespan=lifespan)
+    app.add_middleware(ops.TraceMiddleware, ctx=ctx)
     app.state.ctx = ctx
     app.state.owns_ctx = owns_ctx
+
+    from .management import install_routes, queue_summary
+    install_routes(app, ctx)
 
     @app.get("/healthz")
     async def healthz():
@@ -287,6 +299,10 @@ def create_app(ctx: Context | None = None) -> FastAPI:
         fields = ("ts", "provider", "model", "status_code", "total_tokens", "latency_ms")
         return {
             "sampled_at": time.time(), "keys": keys, "default": ctx.router._global_default,
+            "jobs": queue_summary(ctx),
+            "disabled": [{"id": k.id, "provider": k.provider} for k in ctx.db.list_keys() if not k.enabled],
+            "provider_stats": provider_stats(ctx.db),
+            "strategy": ctx.settings.strategy,
             "index_age_seconds": int(age) if math.isfinite(age) else None,
             "model_refresh_errors": ctx.router.refresh_errors,
             "settings_error": app.state.refresh.error,
@@ -336,7 +352,7 @@ def create_app(ctx: Context | None = None) -> FastAPI:
         if not authorized(ctx, request):
             return unauthorized()
         row = ctx.db.get_deferred(request_id)
-        if row is None:
+        if row is None or (request.state.owner and row["owner"] != request.state.owner):
             return err(
                 "Unknown or expired request id. Deferred results are purged after their TTL.",
                 "not_found_error",
@@ -414,6 +430,10 @@ async def forward(
     if provider_hint is not None and not isinstance(provider_hint, str):
         return err("'provider' must be a string.", "invalid_request_error", 400)
     model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        return err("Model must be a string.", "invalid_request_error", 400)
+    if ops.current.get() is not None:
+        ops.current.get()["requested_model"] = model
 
     # Parse optional quality floor from caller.
     floor_header = request.headers.get("x-quality-floor")
@@ -532,6 +552,9 @@ async def run_request(
             "no_available_keys",
             503,
         )
+    attempts = [a for a in attempts if ops.can_spend(ctx, a.provider_id)]
+    if not attempts:
+        return err("Spending limit reached.", "budget_exceeded", 402)
     deadline = time.monotonic() + ctx.settings.capacity_wait
     while True:
         delay = capacity_delay(ctx, attempts, estimated)
@@ -561,8 +584,9 @@ async def run_request(
             break
         if attempt.provider_id in skipped or not ctx.states.get(attempt.key_id).is_available():
             continue
-        if not attempt.candidate.bucket.can_send(estimated):
+        if not ops.can_spend(ctx, attempt.provider_id) or not ctx.pool.reserve(attempt.key_id, estimated):
             continue
+        ops.attempt_started(attempt, body["model"])
         count += 1
         payload = deepcopy(body)
         attempt.provider.sanitize_messages(payload)
@@ -572,7 +596,6 @@ async def run_request(
             **attempt.provider.auth_headers(attempt.secret),
         }
         params = attempt.provider.auth_params(attempt.secret)
-        ctx.pool.consume(attempt.key_id, estimated)
         started = time.perf_counter()
 
         if stream:
@@ -605,7 +628,7 @@ async def run_request(
                 prompt_tokens=tokens[0],
                 completion_tokens=tokens[1],
                 total_tokens=tokens[2],
-                cost_usd=cost_usd(body["model"], tokens[0], tokens[1]),
+                cost_usd=charge(body["model"], attempt.provider_id, tokens[0], tokens[1]),
                 status_code=200,
                 latency_ms=latency,
                 tier=resolution.tier,
@@ -622,6 +645,11 @@ async def run_request(
         if not retriable:
             return Response(content=resp.content, media_type="application/json", status_code=resp.status_code)
 
+    if count == 0:
+        delay = capacity_delay(ctx, attempts, estimated)
+        if defer_when_no_capacity:
+            return None
+        return cooling_error(max(1, math.ceil(delay or 1)))
     return err(
         f"All {count} attempts failed for '{resolution.bare_model}'. Last: {last_err}",
         "upstream_exhausted",
@@ -646,16 +674,14 @@ def defer_request(
     )
     eta_seconds = estimate_eta(ctx, providers)
     retry_after = max(1, math.ceil(eta_seconds))
-    if ctx.db.count_deferred("queued") >= ctx.settings.deferred_max_queue:
-        return err(
-            "Deferred queue is full; try again shortly.", "queue_full", 429,
-            retry_after=retry_after,
-        )
 
     body.pop("stream", None)
     body.pop("stream_options", None)
     rid = new_request_id()
-    ctx.db.create_deferred(
+    trace = ops.current.get()
+    accepted = ctx.db.create_deferred(
+        max_queue=ctx.settings.deferred_max_queue,
+        owner=trace["owner"] if trace else 0,
         id=rid,
         path=path,
         body=json.dumps(body),
@@ -664,6 +690,10 @@ def defer_request(
         floor=floor,
         eta=time.time() + eta_seconds,
     )
+    if not accepted:
+        return err("Deferred queue is full, try again shortly.", "queue_full", 429, retry_after=retry_after)
+    if trace:
+        trace["job"] = rid
     ctx.db.record_event(
         type="deferred",
         model=resolution.bare_model,
@@ -697,15 +727,43 @@ async def deferred_worker(app: FastAPI) -> None:
         try:
             await asyncio.sleep(s.deferred_poll)
             ctx.db.purge_deferred(s.deferred_ttl, s.deferred_max_queue_age)
-            for row in ctx.db.queued_deferred(limit=20):
-                await _run_deferred_job(ctx, client, writer, row)
+            ctx.db.reset_running_deferred()
+            due = ctx.db.queued_deferred(limit=20)
+            for start in range(0, len(due), 4):
+                await asyncio.gather(*(
+                    _run_deferred_job(ctx, client, writer, row) for row in due[start:start+4]
+                ))
         except asyncio.CancelledError:
-            break
-        except Exception:
-            continue
+            raise
+        except Exception as exc:
+            logging.getLogger(__name__).error("Deferred worker failed: %s", type(exc).__name__)
 
 
 async def _run_deferred_job(ctx: Context, client, writer, row) -> None:
+    rid = row["id"]
+    timeout = max(30, ctx.settings.request_timeout * (1 + ctx.settings.max_retries))
+    if not ctx.db.set_deferred_running(rid, timeout + 30, row["attempts"]):
+        return
+    token = ops.begin(ctx, "/v1"+row["path"], row["owner"], rid)
+    ops.current.get()["requested_model"] = row["model"]
+    try:
+        await asyncio.wait_for(_dispatch_job(ctx, client, writer, row), timeout)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Job %s failed: %s", rid, type(exc).__name__)
+        if row["failures"] >= 4:
+            ctx.db.fail_deferred(rid, 502, "Retry limit exceeded", row["attempts"]+1)
+        else:
+            with ctx.db.conn:
+                ctx.db.conn.execute(
+                    "UPDATE deferred SET status='queued', failures=failures+1, eta=? WHERE id=? AND attempts=?",
+                    (time.time() + 2 ** row["failures"], rid, row["attempts"]+1),
+                )
+    finally:
+        saved = ctx.db.get_deferred(rid)
+        ops.finish(token, (saved["status_code"] or 202) if saved else 500)
+
+
+async def _dispatch_job(ctx, client, writer, row):
     rid = row["id"]
     try:
         body = json.loads(row["body"])
@@ -717,22 +775,18 @@ async def _run_deferred_job(ctx: Context, client, writer, row) -> None:
         ctx.db.fail_deferred(rid, 404, "Request is no longer routable.")
         return
 
-    ctx.db.set_deferred_running(rid)
-    try:
-        resp = await run_request(
-            ctx, client, writer, row["path"], body, resolution,
-            allow_stream=False, defer_when_no_capacity=True,
-        )
-    except Exception:
-        ctx.db.requeue_deferred(rid, time.time() + estimate_eta(ctx, resolution.providers))
-        return
+    resp = await run_request(
+        ctx, client, writer, row["path"], body, resolution,
+        allow_stream=False, defer_when_no_capacity=True,
+    )
     if resp is None:
-        ctx.db.requeue_deferred(rid, time.time() + estimate_eta(ctx, resolution.providers))
+        delay = max(1, estimate_eta(ctx, resolution.providers))
+        ctx.db.requeue_deferred(rid, time.time() + delay, row["attempts"]+1)
         return
     if resp.status_code >= 400:
-        ctx.db.fail_deferred(rid, resp.status_code, bytes(resp.body).decode("utf-8", "replace"))
+        ctx.db.fail_deferred(rid, resp.status_code, bytes(resp.body).decode("utf-8", "replace"), row["attempts"]+1)
         return
-    ctx.db.complete_deferred(rid, resp.status_code, bytes(resp.body))
+    ctx.db.complete_deferred(rid, resp.status_code, bytes(resp.body), row["attempts"]+1)
 
 
 def extract_usage(content: bytes) -> tuple[int, int, int]:
@@ -906,7 +960,7 @@ async def try_stream(
                 prompt_tokens=prompt,
                 completion_tokens=completion,
                 total_tokens=total,
-                cost_usd=cost_usd(body["model"], prompt, completion),
+                cost_usd=charge(body["model"], attempt.provider_id, prompt, completion),
                 status_code=status, error=error,
                 latency_ms=int((time.perf_counter() - started) * 1000),
                 stream=True,

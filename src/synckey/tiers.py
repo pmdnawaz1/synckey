@@ -133,11 +133,32 @@ def load_overrides(tiers: dict[str, str], prices: dict[str, list]) -> None:
     _price_overrides.update(next_prices)
 
 
+_catalog = {}
+_derived = {}
+
+
+def load_catalog(prices, derive=False):
+    _catalog.clear()
+    _derived.clear()
+    for model, pair in prices.items():
+        _catalog[model.lower()] = tuple(pair)
+        if derive:
+            output = pair[1]
+            _derived[model.lower()] = FRONTIER if output >= 15 else HIGH if output >= 4 else MID if output >= 1 else LOW
+
+
+def exact_price(model):
+    key = model.lower()
+    return _price_overrides.get(key) or _catalog.get(key)
+
+
 def model_tier(model: str) -> int | None:
     """Return the capability tier for a model name, or None if unknown."""
     key = model.lower()
     if key in _tier_overrides:
         return _tier_overrides[key]
+    if key in _derived:
+        return _derived[key]
     for rx, tier in _PATTERNS:
         if rx.search(model):
             return tier
@@ -147,8 +168,8 @@ def model_tier(model: str) -> int | None:
 def model_price(model: str) -> tuple[float, float] | None:
     """Return (input, output) price in $/M tokens, or None if unknown."""
     key = model.lower()
-    if key in _price_overrides:
-        return _price_overrides[key]
+    if exact_price(key):
+        return exact_price(key)
     for rx, price in _PRICES:
         if rx.search(model):
             return price
