@@ -10,6 +10,23 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS clients (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, digest TEXT UNIQUE,
+    enabled INTEGER DEFAULT 1, batch INTEGER DEFAULT 0, daily REAL, monthly REAL
+);
+CREATE TABLE IF NOT EXISTS spend (
+    day TEXT, owner INTEGER, provider TEXT, usd REAL, PRIMARY KEY(day,owner,provider)
+);
+CREATE TABLE IF NOT EXISTS traces (
+    id TEXT PRIMARY KEY, ts REAL, owner INTEGER, status INTEGER, data TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_trace_time ON traces(ts);
+CREATE TABLE IF NOT EXISTS reservations (
+    key_id INTEGER PRIMARY KEY, ts REAL, remaining REAL, tokens REAL, rpm REAL, tpm REAL
+);
+CREATE TABLE IF NOT EXISTS emissions (key_id INTEGER, ts REAL);
+CREATE INDEX IF NOT EXISTS idx_emissions ON emissions(key_id,ts);
+CREATE INDEX IF NOT EXISTS idx_emission_time ON emissions(ts);
 CREATE TABLE IF NOT EXISTS meta (
     name  TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -139,6 +156,13 @@ class Database:
         self.conn.executescript(SCHEMA)
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
+            fields = {r[1] for r in self.conn.execute("PRAGMA table_info(deferred)")}
+            for name, kind in (("lease_until", "REAL"), ("owner", "INTEGER DEFAULT 0"),
+                               ("batch", "TEXT"), ("item", "TEXT"), ("failures", "INTEGER DEFAULT 0")):
+                if name not in fields:
+                    self.conn.execute(f"ALTER TABLE deferred ADD COLUMN {name} {kind}")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_due ON deferred(status,eta,created_at)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_batch ON deferred(batch)")
             columns = self.conn.execute("PRAGMA table_info(usage)").fetchall()
             if not any(column["name"] == "audio_seconds" for column in columns):
                 self.conn.execute("ALTER TABLE usage ADD COLUMN audio_seconds REAL")
@@ -356,21 +380,27 @@ class Database:
         provider_hint: str | None,
         floor: int | None,
         eta: float | None,
-    ) -> None:
-        self.conn.execute(
-            "INSERT INTO deferred(id, created_at, status, path, body, model, "
-            "provider_hint, floor, eta) VALUES(?,?,?,?,?,?,?,?,?)",
-            (id, time.time(), "queued", path, body, model, provider_hint, floor, eta),
-        )
-        self.conn.commit()
+        owner: int = 0,
+        max_queue: int | None = None,
+    ) -> bool:
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if max_queue is not None and self.count_deferred("queued") >= max_queue:
+                return False
+            self.conn.execute(
+                "INSERT INTO deferred(id, created_at, status, path, body, model, "
+                "provider_hint, floor, eta, owner) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (id, time.time(), "queued", path, body, model, provider_hint, floor, eta, owner),
+            )
+            return True
 
     def get_deferred(self, id: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM deferred WHERE id=?", (id,)).fetchone()
 
     def queued_deferred(self, limit: int = 50) -> list[sqlite3.Row]:
         return self.conn.execute(
-            "SELECT * FROM deferred WHERE status='queued' ORDER BY created_at LIMIT ?",
-            (limit,),
+            "SELECT * FROM deferred WHERE status='queued' AND COALESCE(eta,0)<=? "
+            "ORDER BY created_at, id LIMIT ?", (time.time(), limit),
         ).fetchall()
 
     def count_deferred(self, status: str | None = None) -> int:
@@ -387,38 +417,41 @@ class Database:
             "SELECT * FROM deferred ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
 
-    def set_deferred_running(self, id: str) -> None:
+    def set_deferred_running(self, id: str, lease: float = 0, generation=None) -> bool:
+        with self.conn:
+            return bool(self.conn.execute(
+                "UPDATE deferred SET status='running', attempts=attempts+1, lease_until=? "
+                "WHERE id=? AND status='queued' AND (? IS NULL OR attempts=?)",
+                (time.time() + lease, id, generation, generation),
+            ).rowcount)
+
+    def requeue_deferred(self, id: str, eta: float | None, generation=None) -> None:
         self.conn.execute(
-            "UPDATE deferred SET status='running', attempts=attempts+1 WHERE id=?", (id,)
+            "UPDATE deferred SET status='queued', eta=? WHERE id=? AND (? IS NULL OR attempts=?)", (eta, id, generation, generation)
         )
         self.conn.commit()
 
-    def requeue_deferred(self, id: str, eta: float | None) -> None:
-        self.conn.execute(
-            "UPDATE deferred SET status='queued', eta=? WHERE id=?", (eta, id)
-        )
-        self.conn.commit()
-
-    def complete_deferred(self, id: str, status_code: int, response: bytes) -> None:
+    def complete_deferred(self, id: str, status_code: int, response: bytes, generation=None) -> None:
         self.conn.execute(
             "UPDATE deferred SET status='done', status_code=?, response=?, completed_at=? "
-            "WHERE id=?",
-            (status_code, response, time.time(), id),
+            "WHERE id=? AND (? IS NULL OR attempts=?)",
+            (status_code, response, time.time(), id, generation, generation),
         )
         self.conn.commit()
 
-    def fail_deferred(self, id: str, status_code: int, error: str) -> None:
+    def fail_deferred(self, id: str, status_code: int, error: str, generation=None) -> None:
         self.conn.execute(
             "UPDATE deferred SET status='error', status_code=?, error=?, completed_at=? "
-            "WHERE id=?",
-            (status_code, error[:500], time.time(), id),
+            "WHERE id=? AND (? IS NULL OR attempts=?)",
+            (status_code, error[:500], time.time(), id, generation, generation),
         )
         self.conn.commit()
 
     def reset_running_deferred(self) -> int:
         """On startup, return any 'running' jobs (from a crash) to the queue."""
         cur = self.conn.execute(
-            "UPDATE deferred SET status='queued' WHERE status='running'"
+            "UPDATE deferred SET status='queued' WHERE status='running' AND COALESCE(lease_until,0)<=?",
+            (time.time(),)
         )
         self.conn.commit()
         return cur.rowcount
@@ -426,11 +459,19 @@ class Database:
     def purge_deferred(self, ttl: float, max_queue_age: float) -> int:
         """Delete finished jobs older than `ttl` and queued jobs stuck past `max_queue_age`."""
         now = time.time()
-        cur = self.conn.execute(
-            "DELETE FROM deferred WHERE "
-            "(status IN ('done','error') AND completed_at IS NOT NULL AND completed_at < ?) "
-            "OR (status='queued' AND created_at < ?)",
-            (now - ttl, now - max_queue_age),
-        )
-        self.conn.commit()
-        return cur.rowcount
+        with self.conn:
+            # Keep all results available until the last item has finished.
+            self.conn.execute(
+                "UPDATE deferred SET status='error', error='Queue time expired', "
+                "status_code=408, completed_at=? WHERE batch IS NOT NULL "
+                "AND status='queued' AND created_at<?", (now, now-max_queue_age)
+            )
+            cur = self.conn.execute(
+                "DELETE FROM deferred WHERE (batch IS NULL AND ("
+                "(status IN ('done','error') AND completed_at < ?) OR "
+                "(status='queued' AND created_at < ?))) OR batch IN "
+                "(SELECT batch FROM deferred WHERE batch IS NOT NULL GROUP BY batch "
+                "HAVING count(*)=count(completed_at) AND max(completed_at)<?)",
+                (now-ttl, now-max_queue_age, now-ttl),
+            )
+            return cur.rowcount

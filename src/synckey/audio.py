@@ -135,6 +135,7 @@ def transcription_duration(resp: httpx.Response, audio: memoryview) -> float | N
 
 
 async def transcriptions(ctx: Context, request: Request) -> Response:
+    from . import operations as ops
     from .server import (
         authorized,
         available_attempts,
@@ -184,6 +185,9 @@ async def transcriptions(ctx: Context, request: Request) -> Response:
             503,
         )
 
+    attempts = [a for a in attempts if ops.can_spend(ctx, a.provider_id)]
+    if not attempts:
+        return err("Spending limit reached.", "budget_exceeded", 402)
     retry_after = cooling_retry_after(ctx, attempts)
     if retry_after is not None:
         return cooling_error(retry_after)
@@ -200,7 +204,10 @@ async def transcriptions(ctx: Context, request: Request) -> Response:
             "Content-Type": content_type,
             **attempt.provider.auth_headers(attempt.secret),
         }
-        ctx.pool.consume(attempt.key_id, 0)
+        if not ctx.pool.reserve(attempt.key_id, 0):
+            last_err, last_status = "Key at capacity", 429
+            continue
+        ops.attempt_started(attempt, model)
         started = time.perf_counter()
         try:
             resp = await client.post(

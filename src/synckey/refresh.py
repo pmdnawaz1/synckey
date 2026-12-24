@@ -14,7 +14,7 @@ REFRESH_SECONDS = 45 * 60
 
 # Keep transport, authentication and worker configuration fixed until restart.
 LIVE_FIELDS = (
-    "provider_priority", "cross_provider_fallback", "max_retries", "default_cooldown",
+    "strategy", "provider_priority", "cross_provider_fallback", "max_retries", "default_cooldown",
     "tier_fallback_enabled", "deep_cooling_threshold", "tier_overrides", "price_overrides",
 )
 
@@ -43,18 +43,6 @@ class Refresh:
         if snapshot == self.applied:
             return
         updated = replace(ctx.settings, **fields)
-        if not isinstance(updated.provider_priority, list) or not all(
-            isinstance(p, str) for p in updated.provider_priority
-        ):
-            raise ValueError("Invalid provider priority")
-        if type(updated.max_retries) is not int or updated.max_retries < 0:
-            raise ValueError("Invalid retry count")
-        for name in ("default_cooldown", "deep_cooling_threshold"):
-            value = getattr(updated, name)
-            if type(value) not in (int, float) or not 0 <= value < float("inf"):
-                raise ValueError("Invalid cooldown")
-        if any(type(v) is not bool for v in (updated.cross_provider_fallback, updated.tier_fallback_enabled)):
-            raise ValueError("Invalid fallback setting")
         # Validate the whole snapshot before publishing it in one event-loop turn.
         aliases, default, defaults = snapshot[2:]
         for mapping in (aliases, defaults):
@@ -63,11 +51,6 @@ class Refresh:
         tiers = {**updated.tier_overrides, **overrides}
         if any(name.lower() not in TIER_BY_NAME for name in tiers.values()):
             raise ValueError("Invalid model tier")
-        for prices in updated.price_overrides.values():
-            if not isinstance(prices, list) or len(prices) != 2 or not all(
-                type(price) in (int, float) and 0 <= price < float("inf") for price in prices
-            ):
-                raise ValueError("Invalid model price")
         load_overrides(tiers, updated.price_overrides)
         router.set_preferences(aliases, default, defaults)
         ctx.settings = router.settings = updated
@@ -98,7 +81,17 @@ class Refresh:
         if keys != self.keys or (keys and time.monotonic() >= self.next_refresh):
             self.keys = keys
             self.next_refresh = time.monotonic() + REFRESH_SECONDS
-            self.task = asyncio.create_task(ctx.router.refresh_index(ctx.first_secret))
+            self.task = asyncio.create_task(ctx.router.refresh_index(ctx.discovery_keys))
+
+    async def prices(self):
+        from .policy import update_catalog
+        while True:
+            cached = self.ctx.db.get_json("catalog", {})
+            delay = cached.get("ts", 0) + 86400 - time.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if not await update_catalog(self.ctx):
+                await asyncio.sleep(900)
 
     async def run(self):
         try:

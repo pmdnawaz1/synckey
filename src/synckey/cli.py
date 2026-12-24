@@ -14,7 +14,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__
+from . import __version__, commands
 from .config import ensure_home, generate_unified_key, home
 from .context import Context
 from .db import sha256
@@ -46,6 +46,11 @@ tier_app = typer.Typer(help="Inspect and override model quality tiers.", no_args
 app.add_typer(tier_app, name="tier")
 routing_app = typer.Typer(help="Routing preferences: provider priority and fallback presets.")
 app.add_typer(routing_app, name="routing")
+
+app.add_typer(commands.clients, name="clients")
+app.command()(commands.doctor)
+app.command()(commands.explain)
+config_app.command("validate")(commands.validate)
 
 console = Console()
 err_con = Console(stderr=True)
@@ -264,7 +269,7 @@ def models(
     ctx = load_ctx()
     if refresh or not ctx.router.index:
         console.print("[dim]Querying providers...[/]")
-        discovered = asyncio.run(ctx.router.refresh_index(ctx.first_secret))
+        discovered = asyncio.run(ctx.router.refresh_index(ctx.discovery_keys))
         for pid, ms in discovered.items():
             color = "green" if ms else "red"
             console.print(f"  [{color}]{pid}[/]: {len(ms)} models")
@@ -877,7 +882,7 @@ def serve(
     host: str = typer.Option(None, "--host", "-h"),
     port: int = typer.Option(None, "--port", "-p"),
     background: bool = typer.Option(True, "--background/--foreground", "-b/-f", help="Detach once the gateway is listening (default); --foreground blocks until Ctrl+C."),
-    workers: int = typer.Option(1, "--workers", "-w", help="Only one worker is supported because rate limits are process-local."),
+    workers: int = typer.Option(1, "--workers", "-w", help="Gateway worker processes sharing one SQLite database."),
 ):
     """Run the unified OpenAI-compatible gateway (background by default)."""
     import subprocess
@@ -885,9 +890,9 @@ def serve(
     import os
     import time
 
-    if workers != 1:
+    if workers < 1:
         raise typer.BadParameter(
-            "Use --workers 1. Multiple processes cannot share live key limits or queue ownership.",
+            "Use --workers 1 or a larger positive integer.",
             param_hint="--workers",
         )
 
@@ -934,8 +939,8 @@ def serve(
         code = (
             "from synckey.server import create_app;"
             "import uvicorn;"
-            f"uvicorn.run(create_app(), host={bind_host!r}, port={bind_port}, "
-            "workers=1, log_level='warning', access_log=False)"
+            f"uvicorn.run('synckey.server:create_worker_app', factory=True, host={bind_host!r}, "
+            f"port={bind_port}, workers={workers}, log_level='warning', access_log=False)"
         )
         log = open(_log_file(), "ab")
         kwargs = {"cwd": os.getcwd(), "stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT}
@@ -974,10 +979,11 @@ def serve(
 
     try:
         uvicorn.run(
-            create_app(),
+            "synckey.server:create_worker_app" if workers > 1 else create_app(),
+            factory=workers > 1,
             host=bind_host,
             port=bind_port,
-            workers=1,
+            workers=workers,
             log_level="warning",
             access_log=False,
         )

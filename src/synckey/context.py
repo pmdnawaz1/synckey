@@ -12,7 +12,7 @@ from .prefs import Prefs
 from .providers import BUILTIN, Provider
 from .router import Router
 from .state import StateStore
-from .tiers import load_overrides
+from .tiers import load_catalog, load_overrides
 
 
 def merged_providers(settings: Settings) -> dict[str, Provider]:
@@ -55,6 +55,8 @@ class Context:
         # the DB (set via `synckey tier set`). DB wins on conflict.
         merged_tiers = {**self.settings.tier_overrides, **self.prefs.tier_overrides()}
         load_overrides(merged_tiers, self.settings.price_overrides)
+        catalog = self.db.get_json("catalog", {}) if self.settings.live_prices else {}
+        load_catalog(catalog.get("prices", {}), self.settings.price_tiers)
         self.states = StateStore(self.db.path)
         self.pool = KeyPool(
             self.db,
@@ -63,6 +65,15 @@ class Context:
             default_cooldown=self.settings.default_cooldown,
         )
         self.router = Router(self.db, self.providers, self.settings, self.prefs)
+
+    def discovery_keys(self, provider_id):
+        secrets = {}
+        for key in self.db.list_keys(provider=provider_id, enabled_only=True):
+            try:
+                secrets[key.id] = self.box.open(key.secret)
+            except RuntimeError:
+                continue
+        return secrets
 
     def first_secret(self, provider_id: str) -> str | None:
         keys = self.db.list_keys(provider=provider_id, enabled_only=True)

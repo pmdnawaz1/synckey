@@ -15,7 +15,7 @@ log = logging.getLogger(__name__)
 def purge_batch(path: Path, cutoff: float, limit: int = 500) -> int:
     """Delete at most one batch per history table, never queue or key records."""
     with closing(sqlite3.connect(path, timeout=1)) as conn:
-        for table in ("usage", "events", "routing_chains"):
+        for table in ("usage", "events", "routing_chains", "traces"):
             with conn:
                 conn.execute(
                     f"DELETE FROM {table} WHERE id IN "
