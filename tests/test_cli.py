@@ -219,3 +219,25 @@ def test_serve_detaches_by_default(synckey_home, monkeypatch):
     assert r.exit_code == 0, r.output
     assert "running in background" in r.output
     assert (Path(synckey_home) / "gateway.pid").read_text().strip() == "4242"
+
+
+def test_serve_rejects_unsafe_worker_counts_before_setup(synckey_home):
+    for mode in ("--foreground", "--background"):
+        for workers in ("0", "-1", "2"):
+            result = runner.invoke(app, ["serve", mode, "--workers", workers])
+            assert result.exit_code == 2, result.output
+            assert "Use --workers 1" in result.output
+    assert not (Path(synckey_home) / "synckey.db").exists()
+
+
+def test_serve_explicit_single_worker(ctx, monkeypatch):
+    from unittest.mock import Mock
+
+    run = Mock()
+    monkeypatch.setattr("uvicorn.run", run)
+    monkeypatch.setattr("synckey.cli._port_in_use", lambda *_: False)
+    result = runner.invoke(app, ["serve", "--foreground", "--workers", "1"])
+    assert result.exit_code == 0, result.output
+    run.assert_called_once()
+    assert run.call_args.kwargs["workers"] == 1
+    run.call_args.args[0].state.ctx.close()

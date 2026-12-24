@@ -538,3 +538,10 @@ def test_tier_fallback_on_deep_cooling(ctx):
     import json as _json
     assert _json.loads(openai_route.calls.last.request.content)["model"] == "gpt-5"
     assert any(e["type"] == "tier_fallback" for e in ctx.db.recent_events(10))
+
+
+def test_gateway_reports_installed_version(ctx):
+    from importlib.metadata import version
+    from synckey import __version__
+
+    assert create_app(ctx).version == __version__ == version("synckey")
