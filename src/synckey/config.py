@@ -11,6 +11,7 @@ is persisted, so the plaintext is shown exactly once.
 
 from __future__ import annotations
 
+import math
 import os
 import secrets
 import tomllib
@@ -40,6 +41,7 @@ def config_path() -> Path:
 class Settings:
     host: str = "127.0.0.1"
     port: int = 8787
+    capacity_wait: float = 30.0
     request_timeout: float = 120.0
     max_connections: int = 600
     max_keepalive: int = 300
@@ -59,7 +61,7 @@ class Settings:
     # User-defined model pricing overrides, e.g. {"my-model": [1.0, 3.0]}.
     price_overrides: dict[str, list] = field(default_factory=dict)
     custom_providers: list[dict] = field(default_factory=list)
-    # Deferred queue: when all keys are cooling, accept the request, return a
+    # Deferred queue: when busy and the caller opts in, accept the request, return a
     # request id, run it when capacity frees, and serve the result on a later GET.
     deferred_enabled: bool = True
     deferred_ttl: float = 3600.0          # keep a finished response this long, then purge
@@ -68,6 +70,8 @@ class Settings:
     deferred_max_queue_age: float = 86400.0  # drop a job that never ran within this window
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.capacity_wait) or self.capacity_wait < 0:
+            raise ValueError("gateway.capacity_wait must be finite and nonnegative.")
         if type(self.max_json_body_bytes) is not int or self.max_json_body_bytes <= 0:
             raise ValueError("gateway.max_json_body_bytes must be a positive integer.")
 
@@ -84,6 +88,7 @@ class Settings:
         return cls(
             host=gw.get("host", cls.host),
             port=gw.get("port", cls.port),
+            capacity_wait=gw.get("capacity_wait", cls.capacity_wait),
             request_timeout=gw.get("request_timeout", cls.request_timeout),
             max_connections=gw.get("max_connections", cls.max_connections),
             max_keepalive=gw.get("max_keepalive", cls.max_keepalive),
@@ -115,6 +120,7 @@ class Settings:
                 pass
         data.setdefault("gateway", {})["host"] = self.host
         data.setdefault("gateway", {})["port"] = self.port
+        data.setdefault("gateway", {})["capacity_wait"] = self.capacity_wait
         data.setdefault("gateway", {})["request_timeout"] = self.request_timeout
         data.setdefault("gateway", {})["max_connections"] = self.max_connections
         data.setdefault("gateway", {})["max_keepalive"] = self.max_keepalive
