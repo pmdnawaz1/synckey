@@ -418,17 +418,98 @@ JSON response, ready to use.
 | **Disk** | SQLite DB (~1MB per 10K requests) | Configurable TTL |
 | **Latency Overhead** | 2-5ms | Adds ~10ms at 100 concurrent |
 
-SyncKey runs a single asynchronous worker. Keep one gateway process per database.
-Each process maintains its own rate limits and key health, and starting another
-worker can cause a queued request to run twice. Both foreground and background
-modes reject worker counts other than one.
+SyncKey starts one worker by default. Use `synckey serve --foreground --workers 2`
+for multiple processes on the same host. Keep them on the same local SQLite
+database. Workers share request and token reservations, key health and job
+claims. Run a single gateway deployment per database. Job recovery after a
+crash can repeat an upstream operation that already succeeded before its
+result was saved.
+
+See the [API reference](docs/api-reference.md) for batch submission, traces and metrics.
+
+## Application keys and spending
+
+Keep the setup key for administration. Issue a separate credential for each app.
+The create command prints the secret once. SyncKey stores only its hash.
+
+```bash
+synckey clients create editor --daily 5 --monthly 40
+synckey clients create labeler --batch
+synckey clients list
+synckey clients revoke editor
+```
+
+Application keys can call inference, list models and retrieve their own jobs
+and traces. Add `--batch` to submit and poll batches. The setup key can access
+all jobs, metrics, dashboard data and administrative actions.
+
+Set provider budgets in `config.toml` and restart the gateway.
+
+```toml
+[budgets.groq]
+daily = 10
+monthly = 100
+```
+
+**Budget behavior** — SyncKey checks reported USD costs for the current UTC
+day and calendar month before dispatch. Once a limit is reached, other eligible
+providers can still serve the request. If all are excluded, the gateway returns
+402. These are soft limits. In-flight requests can overshoot them. Missing
+prices, missing token usage and audio charges are unaccounted for. Keep
+provider-side spending controls in place. Daily spend aggregates survive
+history cleanup so that pruning cannot reset a monthly budget.
+
+## Provider selection and pricing
+
+Under `[routing]`, set `strategy` to `priority` (the default), `latency`,
+`reliability` or `cost`. Latency and reliability use mean response time and error
+rate over the latest 1,000 recorded attempts. Cost compares the sum of input and
+output rates. Ties preserve provider order. Ready keys take precedence.
+
+```toml
+[routing]
+strategy = "reliability"
+
+[tiers]
+live_prices = true
+price_tiers = false
+prices = { "groq/example-model" = [0.25, 1.00] }
+```
+
+Live pricing is off by default. When enabled, the gateway downloads the
+[OpenRouter model catalog](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties)
+daily without sending prompts or keys. It caches exact model IDs and retains
+the last valid catalog on failure. Prices are estimates in USD per million
+tokens. A provider-specific price can be set as `provider/model`. Explicit
+overrides take precedence. Restart after changing catalog options.
+
+Enable `price_tiers` with `live_prices` to infer tiers from catalog output
+prices. The low, mid, high and frontier bands start at $0, $1, $4 and $15 per
+million output tokens. Cost is only a proxy for quality. Set explicit tier
+overrides for models with strict quality requirements.
+
+## Diagnostics
+
+```bash
+synckey config validate
+synckey doctor
+synckey explain groq/llama-3.3-70b-versatile
+```
+
+Doctor checks the database, stored credentials and local gateway health without
+sending inference requests. Explain previews stored routes without consuming
+quota. Inference responses include `X-Request-ID` for trace lookup. Set
+`json_logs = true` under `[gateway]` to emit JSON request records on stdout.
+These include identifiers, models, timing, attempts and statuses. Keep logs
+private. Prompts, response text and API credentials are excluded.
+
 
 ---
 
 ## History retention
 
 To keep 90 days of history, set `history_days = 90` under `[gateway]` and restart.
-Cleanup permanently deletes older usage, event and routing records in small
+Cleanup permanently deletes older usage, event, trace and routing records in small
 batches at startup and hourly. Back up the database first if you need these
 records. Totals reflect retained history. Keys and deferred jobs are unaffected.
 The default of zero disables cleanup. SQLite can reuse freed space without
@@ -535,6 +616,12 @@ synckey config set-default mid
 ---
 
 ## Live Dashboard
+
+Press **5** for queued and batch jobs or **6** for provider health, latency
+and errors. In the keys and queue views use **j/k** to select a row.
+Use **e/d** to enable or disable keys, **c** to cancel a queued job or **t**
+to retry a failed job. Confirm with **y**. Other keys dismiss the confirmation.
+
 
 ```bash
 synckey dash  # prompts for the unified key unless SYNCKEY_API_KEY is set
