@@ -5,33 +5,49 @@ section: Get started
 nav_order: 20
 ---
 
-You need Python 3.10 or newer and an API key from at least one AI provider.
+Use Python 3.11 or newer for these instructions. You also need an API key and access to a chat model from at least one provider.
 
-1. Install synckey.
+## Install and configure
 
-   ```bash
-   python -m pip install synckey
-   ```
+```bash
+python -m pip install synckey
+synckey version
+synckey setup
+```
 
-2. Run setup and follow the prompts to add your provider key. Save the unified key shown during setup.
+During setup, save the unified key shown by synckey, add a provider credential, and enter a chat model you can access when asked for the global default. You can also install with `pipx install synckey` if you use pipx.
 
-   ```bash
-   synckey setup
-   ```
+The unified key belongs in your app. The provider key belongs in synckey. If you skip setting a default, enter the exact model ID in each request or run `synckey config set-default MODEL_ID` later.
 
-3. Start the gateway. Leave this terminal open while testing.
+## Start and check the gateway
 
-   ```bash
-   synckey serve --foreground
-   ```
+```bash
+synckey serve --foreground
+```
 
-4. Open another terminal and send a chat request. Replace `YOUR_SYNCKEY_KEY` with the unified key from setup.
+Leave this terminal open. In another terminal, check the local endpoint.
 
-   ```bash
-   curl http://localhost:8787/v1/chat/completions \
-     -H 'Authorization: Bearer YOUR_SYNCKEY_KEY' \
-     -H 'Content-Type: application/json' \
-     -d '{"model":"default","messages":[{"role":"user","content":"Hello!"}]}'
-   ```
+```bash
+curl -fsS http://127.0.0.1:8787/healthz
+```
 
-To connect an OpenAI-compatible SDK, set its base URL to `http://localhost:8787/v1` and its API key to your unified key.
+A response with `"status":"ok"` confirms that the gateway is listening. It also includes the provider IDs with stored keys and counts of live, cooling, and dead keys. Use `synckey test` to check provider credentials.
+
+## Send a chat request
+
+Store your unified key in an environment variable called `SYNCKEY_API_KEY` for these examples. In Bash, you can enter it without echoing it or putting it in shell history.
+
+```bash
+read -rs -p 'synckey key: ' SYNCKEY_API_KEY
+printf '\n'
+export SYNCKEY_API_KEY
+
+curl -i http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer ${SYNCKEY_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"default","messages":[{"role":"user","content":"Say hello in one sentence."}]}'
+```
+
+HTTP 200 returns a chat response. HTTP 202 includes a URL to [check the queued request](deferred-requests.html). If routing fails, run `synckey models --refresh` and retry with a chat model that your provider account can access.
+
+Press Ctrl+C to stop a foreground gateway. For a detached gateway, run `synckey serve` to start it and `synckey stop` to stop it.

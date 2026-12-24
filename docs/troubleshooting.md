@@ -1,16 +1,37 @@
 ---
 title: Troubleshooting
-description: Check the gateway, credentials, and provider limits.
-section: Reference
-nav_order: 50
+description: Diagnose connection, authentication, routing, and provider failures.
+section: Operate
+nav_order: 120
 ---
 
-| What happened | What to check |
-| --- | --- |
-| Connection refused | Start the gateway and check the host and port with `curl http://localhost:8787/healthz`. |
-| HTTP 401 | Check that your app sends the current unified synckey key. If you ran `synckey renew`, update your app with the new key. |
-| HTTP 429 | Wait for the duration in `Retry-After` when present. Run `synckey status` or `synckey dash` to check provider key cooldowns. |
-| Model unavailable | Run `synckey models --refresh` and check that your provider account can use the model. |
-| HTTP 202 | Follow the returned `result_url` to check the queued request. |
+## Check the gateway first
 
-Run `synckey events` to see recent rate limits and fallbacks. Use `synckey usage` to review recorded usage.
+```bash
+curl -i http://127.0.0.1:8787/healthz
+synckey status
+synckey keys
+synckey events --limit 20
+```
+
+Run the CLI under the gateway's state directory. A service may have a different home directory from your terminal account.
+
+## Connection refused
+
+Start `synckey serve --foreground` and read its startup output. By default it binds to `127.0.0.1:8787`. If another process owns that port, use `synckey serve --port 9000` and set the client URL to match. For remote access, check the reverse proxy and its connection to the gateway.
+
+## HTTP 401
+
+If the gateway rejects the unified key, verify that the client sends the current key with the `Bearer` scheme. A provider key cannot authenticate to the gateway. If the problem started after `synckey renew` or `synckey setup --force`, update your app's secret. If the error is from the upstream, use `synckey test` and inspect the provider key state in `synckey keys`.
+
+## Model not found or no available keys
+
+Run `synckey models --refresh`, verify the exact upstream model ID, and check that your provider account has access. A model in the index can still have no usable key. Check for disabled or dead keys and confirm that the model supports the endpoint you are calling.
+
+## HTTP 202 or HTTP 429
+
+A 202 means the request is queued. Poll the path in the response with the same unified key. A 429 means the request was rate limited. Wait for `Retry-After` when present. For repeated cooldowns, inspect recent events, reduce concurrency, and compare local key caps with the provider account's limits.
+
+## HTTP 413 or a failed stream
+
+For JSON, check the body limit in `gateway.max_json_body_bytes`; for audio, check the multipart size. Providers can also enforce per-request token or file limits. [Troubleshoot streaming and request limits](opencode-and-request-limits.html) to separate the gateway limit from the provider's limit and recover the upstream error.
