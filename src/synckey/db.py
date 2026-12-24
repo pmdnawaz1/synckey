@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS routing_chains (
     key_id     INTEGER,
     chain      TEXT    NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_routing_chains_ts ON routing_chains(ts);
 """
 
 USAGE_COLS = (
@@ -125,8 +126,12 @@ def sha256(text: str) -> str:
 
 
 class Database:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, read_only: bool = False):
         self.path = Path(path)
+        if read_only:
+            self.conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)
+            self.conn.row_factory = sqlite3.Row
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row

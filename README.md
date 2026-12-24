@@ -425,6 +425,15 @@ modes reject worker counts other than one.
 
 ---
 
+## History retention
+
+To keep 90 days of history, set `history_days = 90` under `[gateway]` and restart.
+Cleanup permanently deletes older usage, event and routing records in small
+batches at startup and hourly. Back up the database first if you need these
+records. Totals reflect retained history. Keys and deferred jobs are unaffected.
+The default of zero disables cleanup. SQLite can reuse freed space without
+shrinking the database file.
+
 ## Request limits
 
 SyncKey estimates text and tool definitions from their JSON size and budgets
@@ -650,6 +659,7 @@ Config file: `~/.synckey/config.toml`
 [gateway]
 host = "127.0.0.1"
 port = 8787
+history_days = 0    # 0 keeps history indefinitely
 capacity_wait = 30  # seconds, 0 returns immediately when busy
 request_timeout = 120
 max_connections = 600
