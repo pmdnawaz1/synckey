@@ -1,6 +1,8 @@
 import subprocess
 from pathlib import Path
 
+import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from synckey.cli import app
@@ -221,13 +223,16 @@ def test_serve_detaches_by_default(synckey_home, monkeypatch):
     assert (Path(synckey_home) / "gateway.pid").read_text().strip() == "4242"
 
 
-def test_serve_rejects_unsafe_worker_counts_before_setup(synckey_home):
-    for mode in ("--foreground", "--background"):
-        for workers in ("0", "-1", "2"):
-            result = runner.invoke(app, ["serve", mode, "--workers", workers])
-            assert result.exit_code == 2, result.output
-            assert "Use --workers 1" in result.output
-    assert not (Path(synckey_home) / "synckey.db").exists()
+@pytest.mark.parametrize("mode", ["--foreground", "--background"], ids=["foreground", "background"])
+@pytest.mark.parametrize("workers", ["0", "-1", "2"], ids=["zero", "negative", "multiple"])
+def test_serve_rejects_invalid_workers_before_setup(synckey_home, mode, workers):
+    result = runner.invoke(app, ["serve", mode, "--workers", workers])
+
+    assert result.exit_code == 2, result.output
+    # Rich styles option names and numbers separately on GitHub Actions.
+    assert "Use --workers 1" in Text.from_ansi(result.output).plain
+    assert not (synckey_home / "synckey.db").exists()
+    assert not (synckey_home / "gateway.pid").exists()
 
 
 def test_serve_explicit_single_worker(ctx, monkeypatch):

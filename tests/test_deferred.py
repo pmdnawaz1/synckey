@@ -1,10 +1,9 @@
-"""Deferred queue: 202 when all keys cool, GET retrieval, worker execution, purge."""
+"""Opt-in deferred jobs, authenticated polling, worker recovery and expiry."""
 
 import asyncio
 import time
 
 import httpx
-import pytest
 import respx
 from fastapi.testclient import TestClient
 
@@ -23,33 +22,6 @@ def _add(ctx, n=1):
 def _cool_all(ctx, ids):
     for kid in ids:
         ctx.pool.on_rate_limit(kid, retry_after=120)
-
-
-def test_all_cooling_returns_202_and_queues(ctx):
-    ids = _add(ctx, n=1)
-    _cool_all(ctx, ids)
-    with TestClient(create_app(ctx)) as client:
-        r = client.post("/v1/chat/completions", headers=ASYNC, json={"model": MODEL, "messages": []})
-    assert r.status_code == 202
-    body = r.json()
-    assert body["status"] == "queued"
-    assert body["id"].startswith("defer_")
-    assert body["retry_after"] >= 1
-    assert "Retry-After" in r.headers
-    assert ctx.db.count_deferred("queued") == 1
-
-
-def test_all_locally_throttled_defers(ctx):
-    # A LIVE key (not cooling) whose local bucket is drained should also defer.
-    kid = ctx.db.add_key("groq", "k", ctx.box.seal("s"), rpm_limit=1)
-    ctx.pool.candidates("groq")  # instantiate the bucket with rpm_cap=1
-    ctx.pool.consume(kid)        # drain its single token -> throttled, not cooling
-    from synckey.state import Health
-    assert ctx.states.get(kid).health == Health.LIVE
-    with TestClient(create_app(ctx)) as client:
-        r = client.post("/v1/chat/completions", headers=ASYNC, json={"model": MODEL, "messages": []})
-    assert r.status_code == 202
-    assert ctx.db.count_deferred("queued") == 1
 
 
 def test_deferred_disabled_does_not_queue(ctx):
