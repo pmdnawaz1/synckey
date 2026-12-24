@@ -14,7 +14,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__
+from . import __version__, commands
 from .config import ensure_home, generate_unified_key, home
 from .context import Context
 from .db import sha256
@@ -46,6 +46,11 @@ tier_app = typer.Typer(help="Inspect and override model quality tiers.", no_args
 app.add_typer(tier_app, name="tier")
 routing_app = typer.Typer(help="Routing preferences: provider priority and fallback presets.")
 app.add_typer(routing_app, name="routing")
+
+app.add_typer(commands.clients, name="clients")
+app.command()(commands.doctor)
+app.command()(commands.explain)
+config_app.command("validate")(commands.validate)
 
 console = Console()
 err_con = Console(stderr=True)

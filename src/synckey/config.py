@@ -46,6 +46,11 @@ def config_path() -> Path:
 class Settings:
     host: str = "127.0.0.1"
     port: int = 8787
+    strategy: str = "priority"
+    live_prices: bool = False
+    price_tiers: bool = False
+    json_logs: bool = False
+    budgets: dict = field(default_factory=dict)
     history_days: int = 0
     capacity_wait: float = 30.0
     request_timeout: float = 120.0
@@ -76,6 +81,49 @@ class Settings:
     deferred_max_queue_age: float = 86400.0  # drop a job that never ran within this window
 
     def __post_init__(self) -> None:
+        if self.strategy not in ("priority", "latency", "cost", "reliability"):
+            raise ValueError("routing.strategy must be priority, latency, cost or reliability")
+        for name in ("live_prices", "price_tiers", "json_logs", "cross_provider_fallback",
+                     "tier_fallback_enabled", "deferred_enabled"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean")
+        if not isinstance(self.provider_priority, list) or any(not isinstance(v, str) for v in self.provider_priority):
+            raise ValueError("routing.priority must be an array of provider IDs")
+        for name in ("max_retries", "max_connections", "max_keepalive", "deferred_max_queue", "port"):
+            value = getattr(self, name)
+            if type(value) is not int or value < (0 if name in ("max_retries", "max_keepalive") else 1):
+                raise ValueError(f"Invalid {name}")
+        if self.port > 65535:
+            raise ValueError("Invalid port")
+        for name in ("request_timeout", "deferred_poll", "deferred_ttl", "deferred_max_queue_age",
+                     "default_cooldown", "deep_cooling_threshold", "capacity_wait"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"Invalid {name}")
+            if value == 0 and name in ("request_timeout", "deferred_poll"):
+                raise ValueError(f"{name} must be positive")
+        from .tiers import TIER_BY_NAME
+        if not isinstance(self.tier_overrides, dict) or any(
+            not isinstance(v, str) or v.lower() not in TIER_BY_NAME for v in self.tier_overrides.values()
+        ):
+            raise ValueError("Invalid tier override")
+        for prices in self.price_overrides.values():
+            if not isinstance(prices, list) or len(prices) != 2 or not all(
+                type(x) in (int, float) and 0 <= x < math.inf for x in prices
+            ):
+                raise ValueError("Prices require two nonnegative USD amounts")
+        for spec in self.custom_providers:
+            if not isinstance(spec, dict):
+                raise ValueError("Each provider must be a table")
+            limit = spec.get("max_request_tokens")
+            if limit is not None and (type(limit) is not int or limit < 1):
+                raise ValueError("Invalid provider request limit")
+        for provider, limits in self.budgets.items():
+            if not isinstance(limits, dict) or any(
+                key not in ("daily", "monthly") or type(value) not in (int, float)
+                or not 0 < value < math.inf for key, value in limits.items()
+            ):
+                raise ValueError(f"Invalid USD budget for {provider}")
         if type(self.history_days) is not int or not 0 <= self.history_days <= 36500:
             raise ValueError("gateway.history_days must be an integer between 0 and 36500.")
         if not math.isfinite(self.capacity_wait) or self.capacity_wait < 0:
@@ -94,6 +142,11 @@ class Settings:
         tiers = data.get("tiers", {})
         deferred = data.get("deferred", {})
         return cls(
+            strategy=routing.get("strategy", "priority"),
+            live_prices=tiers.get("live_prices", False),
+            price_tiers=tiers.get("price_tiers", False),
+            json_logs=gw.get("json_logs", False),
+            budgets=data.get("budgets", {}),
             host=gw.get("host", cls.host),
             port=gw.get("port", cls.port),
             history_days=gw.get("history_days", cls.history_days),
@@ -121,12 +174,13 @@ class Settings:
     def save(self) -> None:
         """Write current settings back to config.toml."""
         path = config_path()
-        data = {}
-        if path.exists():
-            try:
-                data = tomllib.loads(path.read_text(encoding="utf-8"))
-            except Exception:
-                pass
+        self.__post_init__()
+        data = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data.setdefault("routing", {})["strategy"] = self.strategy
+        data.setdefault("tiers", {})["live_prices"] = self.live_prices
+        data.setdefault("tiers", {})["price_tiers"] = self.price_tiers
+        data.setdefault("gateway", {})["json_logs"] = self.json_logs
+        data["budgets"] = self.budgets
         data.setdefault("gateway", {})["host"] = self.host
         data.setdefault("gateway", {})["port"] = self.port
         data.setdefault("gateway", {})["history_days"] = self.history_days
@@ -150,7 +204,16 @@ class Settings:
         data.setdefault("deferred", {})["max_queue"] = self.deferred_max_queue
         data.setdefault("deferred", {})["max_queue_age"] = self.deferred_max_queue_age
 
-        path.write_text(dumps_toml(data), encoding="utf-8")
+        content = dumps_toml(data)
+        tomllib.loads(content)
+        temp = path.with_suffix(f".{secrets.token_hex(6)}.tmp")
+        try:
+            with temp.open("x", encoding="utf-8") as stream:
+                temp.chmod(0o600)
+                stream.write(content)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 def _toml_key(key: str) -> str:
@@ -188,7 +251,14 @@ def _toml_value(value) -> str:
 
 def dumps_toml(data: dict) -> str:
     lines: list[str] = []
-    for key, value in data.items():
+    # TOML root values must precede the first section header.
+    def section(item):
+        value = item[1]
+        return isinstance(value, dict) or (
+            isinstance(value, list) and bool(value) and all(isinstance(v, dict) for v in value)
+        )
+
+    for key, value in sorted(data.items(), key=section):
         if isinstance(value, dict):
             lines.append(f"[{key}]")
             for sk, sv in value.items():

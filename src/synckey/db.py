@@ -10,6 +10,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS clients (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, digest TEXT UNIQUE,
+    enabled INTEGER DEFAULT 1, batch INTEGER DEFAULT 0, daily REAL, monthly REAL
+);
+CREATE TABLE IF NOT EXISTS spend (
+    day TEXT, owner INTEGER, provider TEXT, usd REAL, PRIMARY KEY(day,owner,provider)
+);
+CREATE TABLE IF NOT EXISTS traces (
+    id TEXT PRIMARY KEY, ts REAL, owner INTEGER, status INTEGER, data TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_trace_time ON traces(ts);
 CREATE TABLE IF NOT EXISTS reservations (
     key_id INTEGER PRIMARY KEY, ts REAL, remaining REAL, tokens REAL, rpm REAL, tpm REAL
 );
@@ -369,11 +380,12 @@ class Database:
         provider_hint: str | None,
         floor: int | None,
         eta: float | None,
+        owner: int = 0,
     ) -> None:
         self.conn.execute(
             "INSERT INTO deferred(id, created_at, status, path, body, model, "
-            "provider_hint, floor, eta) VALUES(?,?,?,?,?,?,?,?,?)",
-            (id, time.time(), "queued", path, body, model, provider_hint, floor, eta),
+            "provider_hint, floor, eta, owner) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (id, time.time(), "queued", path, body, model, provider_hint, floor, eta, owner),
         )
         self.conn.commit()
 

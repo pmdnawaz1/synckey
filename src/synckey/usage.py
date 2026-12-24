@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 
+from .operations import outcome
 from .db import USAGE_INSERT, tune
 
 Row = tuple
@@ -47,6 +48,7 @@ class UsageWriter:
         error: str | None = None,
         audio_seconds: float | None = None,
     ) -> None:
+        outcome(status_code, cost_usd, latency_ms)
         row = (
             time.time(),
             provider,
