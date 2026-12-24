@@ -83,9 +83,8 @@ class Router:
         self._tier_index: dict[int, list[str]] = {}  # tier -> [model_ids in index]
         self._unavailable: set[tuple[str, str]] = set()  # (provider, model) known 404s
         self._index_built_at: float = 0.0
-        # User defaults/aliases are read once at startup (hot-path: no per-request
-        # DB read). CLI changes apply on the next `serve`; call reload_prefs() to
-        # pick them up in-process (tests, the dashboard).
+        self.refresh_errors: list[str] = []
+        self._refresh_lock = asyncio.Lock()
         self._aliases: dict[str, str] = {}
         self._global_default: str | None = None
         self._provider_defaults: dict[str, str] = {}
@@ -93,11 +92,18 @@ class Router:
         self._load_cached_index()
 
     def reload_prefs(self) -> None:
-        self._aliases = {k.lower(): v for k, v in self.prefs.aliases().items()}
-        self._global_default = self.prefs.global_default() or None
-        self._provider_defaults = {
-            k.lower(): v for k, v in self.prefs.provider_defaults().items()
-        }
+        self.set_preferences(self.prefs.aliases(), self.prefs.global_default(), self.prefs.provider_defaults())
+
+    def set_preferences(self, aliases, default, defaults):
+        self._aliases = {k.lower(): v for k, v in aliases.items()}
+        self._global_default = default or None
+        self._provider_defaults = {k.lower(): v for k, v in defaults.items()}
+
+    def reload_cached_index(self):
+        stamp = self.db.get_meta("model_index_timestamp")
+        if stamp and float(stamp) > self._index_built_at:
+            self._load_cached_index()
+            self._unavailable.clear()
 
     def _load_cached_index(self) -> None:
         raw = self.db.get_meta("model_index")
@@ -121,6 +127,7 @@ class Router:
                 }
             ),
         )
+        self.db.set_meta("model_index_timestamp", str(self._index_built_at))
 
     def _rebuild_tier_index(self) -> None:
         self._tier_index = {}
@@ -145,6 +152,10 @@ class Router:
         return self._unavailable
 
     async def refresh_index(self, secret_for) -> dict[str, list[str]]:
+        async with self._refresh_lock:
+            return await self._refresh_index(secret_for)
+
+    async def _refresh_index(self, secret_for):
         configured = self.db.providers_with_keys()
         index: dict[str, set[str]] = {}
         discovered: dict[str, list[str]] = {}
@@ -164,9 +175,18 @@ class Router:
             discovered[pid] = models
             for m in models:
                 index.setdefault(m, set()).add(pid)
+        # A manual refresh may have completed while provider requests were in flight.
+        self.reload_cached_index()
+        failed = {pid for pid in configured if not discovered[pid]}
+        self.refresh_errors = sorted(failed)
+        for model, providers in self._index.items():
+            retained = providers & failed
+            if retained:
+                index.setdefault(model, set()).update(retained)
         self._index = index
-        self._index_built_at = time.time()
-        self._unavailable.clear()
+        if len(failed) < len(configured) or not configured:
+            self._index_built_at = time.time()
+        self._unavailable = {(pid, m) for pid, m in self._unavailable if pid in failed}
         self._rebuild_tier_index()
         self._save_cached_index()
         return discovered

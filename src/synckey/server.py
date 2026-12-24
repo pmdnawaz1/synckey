@@ -42,6 +42,7 @@ from .db import sha256
 from .deferred import estimate_eta, new_request_id
 from .keypool import parse_retry_after, Candidate
 from .providers import Provider
+from .refresh import Refresh
 from .request_body import BodyTooLarge, InvalidBody, read_body
 from .router import Resolution
 from .state import Health
@@ -189,6 +190,8 @@ async def lifespan(app: FastAPI):
     )
     app.state.writer = UsageWriter(ctx.db.path)
     app.state.writer.start()
+    app.state.refresh = Refresh(ctx)
+    watcher = asyncio.create_task(app.state.refresh.run())
     app.state.worker_task = None
     if s.deferred_enabled:
         ctx.db.reset_running_deferred()  # recover jobs interrupted by a crash
@@ -196,6 +199,8 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
         if app.state.worker_task is not None:
             app.state.worker_task.cancel()
             try:
@@ -258,9 +263,13 @@ def create_app(ctx: Context | None = None) -> FastAPI:
                 "cooldown": state.cooldown_remaining(), "rpm": ctx.pool.rpm(key.id),
                 **stats.get(key.id, {}),
             })
+        age = ctx.router.index_age()
         fields = ("ts", "provider", "model", "status_code", "total_tokens", "latency_ms")
         return {
-            "sampled_at": time.time(), "keys": keys, "default": ctx.prefs.global_default(),
+            "sampled_at": time.time(), "keys": keys, "default": ctx.router._global_default,
+            "index_age_seconds": int(age) if math.isfinite(age) else None,
+            "model_refresh_errors": ctx.router.refresh_errors,
+            "settings_error": app.state.refresh.error,
             "recent": [{k: row[k] for k in fields} for row in ctx.db.recent_usage(6)],
             "chains": [dict(row) for row in ctx.db.recent_routing_chains(15)],
         }
