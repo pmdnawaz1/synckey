@@ -50,3 +50,31 @@ def test_restore_and_expire_learned_limit(ctx):
         assert candidate.bucket.rpm_cap == 90
     finally:
         reopened.close()
+
+
+def test_legacy_observation_migration_honors_declared_limit_and_expiry(synckey_home):
+    import sqlite3
+    from contextlib import closing
+
+    from synckey.config import db_path
+
+    now = time.time()
+    with closing(sqlite3.connect(db_path())) as db, db:
+        db.execute(
+            "CREATE TABLE key_state (key_id INTEGER PRIMARY KEY, health INTEGER, "
+            "cooldown_until REAL, dead_reason TEXT, rpm_observed REAL, updated_at REAL)"
+        )
+        db.executemany(
+            "INSERT INTO key_state VALUES (?, 0, 0, '', 50, ?)",
+            [(1, now), (2, now - 90000), (3, now)],
+        )
+
+    with closing(Context()) as gateway:
+        for limit in (90, 90, 20):
+            gateway.db.add_key("groq", "test", gateway.box.seal("key"), rpm_limit=limit)
+
+    # A second startup must preserve timestamps instead of renewing expired limits.
+    with closing(Context()) as reopened:
+        candidates = reopened.pool.candidates("groq")
+        assert {item.key_id: item.bucket.rpm_cap for item in candidates} == {1: 40, 2: 90, 3: 20}
+        assert reopened.states.get(2).observed_at == now - 90000
