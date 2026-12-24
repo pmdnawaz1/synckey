@@ -64,6 +64,15 @@ class Context:
         )
         self.router = Router(self.db, self.providers, self.settings, self.prefs)
 
+    def discovery_keys(self, provider_id):
+        secrets = []
+        for key in self.db.list_keys(provider=provider_id, enabled_only=True):
+            try:
+                secrets.append(self.box.open(key.secret))
+            except RuntimeError:
+                continue
+        return secrets
+
     def first_secret(self, provider_id: str) -> str | None:
         keys = self.db.list_keys(provider=provider_id, enabled_only=True)
         if keys:

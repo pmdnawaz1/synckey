@@ -159,32 +159,42 @@ class Router:
         configured = self.db.providers_with_keys()
         index: dict[str, set[str]] = {}
         discovered: dict[str, list[str]] = {}
-        secrets: dict[str, str | None] = {}
-        for pid in configured:
+        gate = asyncio.Semaphore(8)
+        failed = set()
+
+        async def fetch(pid, secret):
+            async with gate:
+                try:
+                    return await self._fetch_models(client, pid, secret)
+                except (httpx.HTTPError, KeyError, RuntimeError, ValueError):
+                    return []
+
+        async def discover(pid):
             try:
-                secrets[pid] = secret_for(pid)
+                keys = secret_for(pid)
             except RuntimeError:
-                secrets[pid] = None
+                keys = []
+            if not isinstance(keys, list):
+                keys = [keys]
+            results = await asyncio.gather(*(fetch(pid, secret) for secret in keys or [None]))
+            if not all(results):
+                failed.add(pid)
+            discovered[pid] = sorted({model for models in results for model in models})
+
         async with httpx.AsyncClient(timeout=30.0) as client:
-            results = await asyncio.gather(
-                *(self._fetch_models(client, pid, secrets[pid]) for pid in configured),
-                return_exceptions=True,
-            )
-        for pid, result in zip(configured, results):
-            models = [] if isinstance(result, Exception) else result
-            discovered[pid] = models
-            for m in models:
-                index.setdefault(m, set()).add(pid)
+            await asyncio.gather(*(discover(pid) for pid in configured))
+        for pid, models in discovered.items():
+            for model in models:
+                index.setdefault(model, set()).add(pid)
         # A manual refresh may have completed while provider requests were in flight.
         self.reload_cached_index()
-        failed = {pid for pid in configured if not discovered[pid]}
         self.refresh_errors = sorted(failed)
         for model, providers in self._index.items():
             retained = providers & failed
             if retained:
                 index.setdefault(model, set()).update(retained)
         self._index = index
-        if len(failed) < len(configured) or not configured:
+        if any(discovered.values()) or not configured:
             self._index_built_at = time.time()
         self._unavailable = {(pid, m) for pid, m in self._unavailable if pid in failed}
         self._rebuild_tier_index()

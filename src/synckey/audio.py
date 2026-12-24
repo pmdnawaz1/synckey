@@ -200,7 +200,9 @@ async def transcriptions(ctx: Context, request: Request) -> Response:
             "Content-Type": content_type,
             **attempt.provider.auth_headers(attempt.secret),
         }
-        ctx.pool.consume(attempt.key_id, 0)
+        if not ctx.pool.reserve(attempt.key_id, 0):
+            last_err, last_status = "Key at capacity", 429
+            continue
         started = time.perf_counter()
         try:
             resp = await client.post(

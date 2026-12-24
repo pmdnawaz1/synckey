@@ -22,6 +22,7 @@ import asyncio
 from copy import deepcopy
 import hmac
 import json
+import logging
 import math
 import time
 from contextlib import asynccontextmanager
@@ -231,6 +232,12 @@ async def lifespan(app: FastAPI):
         app.state.writer.stop()
         if app.state.owns_ctx:
             ctx.close()
+
+
+def create_worker_app():
+    app = create_app()
+    app.state.ctx.pool.shared = True
+    return app
 
 
 def create_app(ctx: Context | None = None) -> FastAPI:
@@ -561,7 +568,7 @@ async def run_request(
             break
         if attempt.provider_id in skipped or not ctx.states.get(attempt.key_id).is_available():
             continue
-        if not attempt.candidate.bucket.can_send(estimated):
+        if not ctx.pool.reserve(attempt.key_id, estimated):
             continue
         count += 1
         payload = deepcopy(body)
@@ -572,7 +579,6 @@ async def run_request(
             **attempt.provider.auth_headers(attempt.secret),
         }
         params = attempt.provider.auth_params(attempt.secret)
-        ctx.pool.consume(attempt.key_id, estimated)
         started = time.perf_counter()
 
         if stream:
@@ -622,6 +628,11 @@ async def run_request(
         if not retriable:
             return Response(content=resp.content, media_type="application/json", status_code=resp.status_code)
 
+    if count == 0:
+        delay = capacity_delay(ctx, attempts, estimated)
+        if defer_when_no_capacity:
+            return None
+        return cooling_error(max(1, math.ceil(delay or 1)))
     return err(
         f"All {count} attempts failed for '{resolution.bare_model}'. Last: {last_err}",
         "upstream_exhausted",
@@ -697,15 +708,38 @@ async def deferred_worker(app: FastAPI) -> None:
         try:
             await asyncio.sleep(s.deferred_poll)
             ctx.db.purge_deferred(s.deferred_ttl, s.deferred_max_queue_age)
-            for row in ctx.db.queued_deferred(limit=20):
-                await _run_deferred_job(ctx, client, writer, row)
+            ctx.db.reset_running_deferred()
+            due = ctx.db.queued_deferred(limit=20)
+            for start in range(0, len(due), 4):
+                await asyncio.gather(*(
+                    _run_deferred_job(ctx, client, writer, row) for row in due[start:start+4]
+                ))
         except asyncio.CancelledError:
-            break
-        except Exception:
-            continue
+            raise
+        except Exception as exc:
+            logging.getLogger(__name__).error("Deferred worker failed: %s", type(exc).__name__)
 
 
 async def _run_deferred_job(ctx: Context, client, writer, row) -> None:
+    rid = row["id"]
+    timeout = max(30, ctx.settings.request_timeout * (1 + ctx.settings.max_retries))
+    if not ctx.db.set_deferred_running(rid, timeout + 30, row["attempts"]):
+        return
+    try:
+        await asyncio.wait_for(_dispatch_job(ctx, client, writer, row), timeout)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Job %s failed: %s", rid, type(exc).__name__)
+        if row["failures"] >= 4:
+            ctx.db.fail_deferred(rid, 502, "Retry limit exceeded")
+        else:
+            with ctx.db.conn:
+                ctx.db.conn.execute(
+                    "UPDATE deferred SET status='queued', failures=failures+1, eta=? WHERE id=?",
+                    (time.time() + 2 ** row["failures"], rid),
+                )
+
+
+async def _dispatch_job(ctx, client, writer, row):
     rid = row["id"]
     try:
         body = json.loads(row["body"])
@@ -717,15 +751,10 @@ async def _run_deferred_job(ctx: Context, client, writer, row) -> None:
         ctx.db.fail_deferred(rid, 404, "Request is no longer routable.")
         return
 
-    ctx.db.set_deferred_running(rid)
-    try:
-        resp = await run_request(
-            ctx, client, writer, row["path"], body, resolution,
-            allow_stream=False, defer_when_no_capacity=True,
-        )
-    except Exception:
-        ctx.db.requeue_deferred(rid, time.time() + estimate_eta(ctx, resolution.providers))
-        return
+    resp = await run_request(
+        ctx, client, writer, row["path"], body, resolution,
+        allow_stream=False, defer_when_no_capacity=True,
+    )
     if resp is None:
         ctx.db.requeue_deferred(rid, time.time() + estimate_eta(ctx, resolution.providers))
         return

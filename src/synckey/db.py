@@ -10,6 +10,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS reservations (
+    key_id INTEGER PRIMARY KEY, ts REAL, remaining REAL, tokens REAL, rpm REAL, tpm REAL
+);
+CREATE TABLE IF NOT EXISTS emissions (key_id INTEGER, ts REAL);
+CREATE INDEX IF NOT EXISTS idx_emissions ON emissions(key_id,ts);
+CREATE INDEX IF NOT EXISTS idx_emission_time ON emissions(ts);
 CREATE TABLE IF NOT EXISTS meta (
     name  TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -139,6 +145,13 @@ class Database:
         self.conn.executescript(SCHEMA)
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
+            fields = {r[1] for r in self.conn.execute("PRAGMA table_info(deferred)")}
+            for name, kind in (("lease_until", "REAL"), ("owner", "INTEGER DEFAULT 0"),
+                               ("batch", "TEXT"), ("item", "TEXT"), ("failures", "INTEGER DEFAULT 0")):
+                if name not in fields:
+                    self.conn.execute(f"ALTER TABLE deferred ADD COLUMN {name} {kind}")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_due ON deferred(status,eta,created_at)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_batch ON deferred(batch)")
             columns = self.conn.execute("PRAGMA table_info(usage)").fetchall()
             if not any(column["name"] == "audio_seconds" for column in columns):
                 self.conn.execute("ALTER TABLE usage ADD COLUMN audio_seconds REAL")
@@ -369,8 +382,8 @@ class Database:
 
     def queued_deferred(self, limit: int = 50) -> list[sqlite3.Row]:
         return self.conn.execute(
-            "SELECT * FROM deferred WHERE status='queued' ORDER BY created_at LIMIT ?",
-            (limit,),
+            "SELECT * FROM deferred WHERE status='queued' AND COALESCE(eta,0)<=? "
+            "ORDER BY created_at, id LIMIT ?", (time.time(), limit),
         ).fetchall()
 
     def count_deferred(self, status: str | None = None) -> int:
@@ -387,11 +400,13 @@ class Database:
             "SELECT * FROM deferred ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
 
-    def set_deferred_running(self, id: str) -> None:
-        self.conn.execute(
-            "UPDATE deferred SET status='running', attempts=attempts+1 WHERE id=?", (id,)
-        )
-        self.conn.commit()
+    def set_deferred_running(self, id: str, lease: float = 0, generation=None) -> bool:
+        with self.conn:
+            return bool(self.conn.execute(
+                "UPDATE deferred SET status='running', attempts=attempts+1, lease_until=? "
+                "WHERE id=? AND status='queued' AND (? IS NULL OR attempts=?)",
+                (time.time() + lease, id, generation, generation),
+            ).rowcount)
 
     def requeue_deferred(self, id: str, eta: float | None) -> None:
         self.conn.execute(
@@ -418,7 +433,8 @@ class Database:
     def reset_running_deferred(self) -> int:
         """On startup, return any 'running' jobs (from a crash) to the queue."""
         cur = self.conn.execute(
-            "UPDATE deferred SET status='queued' WHERE status='running'"
+            "UPDATE deferred SET status='queued' WHERE status='running' AND COALESCE(lease_until,0)<=?",
+            (time.time(),)
         )
         self.conn.commit()
         return cur.rowcount

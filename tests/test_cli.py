@@ -224,7 +224,7 @@ def test_serve_detaches_by_default(synckey_home, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["--foreground", "--background"], ids=["foreground", "background"])
-@pytest.mark.parametrize("workers", ["0", "-1", "2"], ids=["zero", "negative", "multiple"])
+@pytest.mark.parametrize("workers", ["0", "-1"], ids=["zero", "negative"])
 def test_serve_rejects_invalid_workers_before_setup(synckey_home, mode, workers):
     result = runner.invoke(app, ["serve", mode, "--workers", workers])
 
@@ -246,3 +246,15 @@ def test_serve_explicit_single_worker(ctx, monkeypatch):
     run.assert_called_once()
     assert run.call_args.kwargs["workers"] == 1
     run.call_args.args[0].state.ctx.close()
+
+
+def test_serve_multiple_workers_uses_shared_factory(ctx, monkeypatch):
+    from unittest.mock import Mock
+
+    run = Mock()
+    monkeypatch.setattr("uvicorn.run", run)
+    monkeypatch.setattr("synckey.cli._port_in_use", lambda *_: False)
+    result = runner.invoke(app, ["serve", "--foreground", "--workers", "2"])
+    assert result.exit_code == 0, result.output
+    assert run.call_args.args == ("synckey.server:create_worker_app",)
+    assert run.call_args.kwargs["factory"] and run.call_args.kwargs["workers"] == 2

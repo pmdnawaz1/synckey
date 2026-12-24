@@ -98,7 +98,7 @@ class Refresh:
         if keys != self.keys or (keys and time.monotonic() >= self.next_refresh):
             self.keys = keys
             self.next_refresh = time.monotonic() + REFRESH_SECONDS
-            self.task = asyncio.create_task(ctx.router.refresh_index(ctx.first_secret))
+            self.task = asyncio.create_task(ctx.router.refresh_index(ctx.discovery_keys))
 
     async def run(self):
         try:
