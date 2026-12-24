@@ -104,6 +104,7 @@ class KeyPool:
                 continue
 
             bucket = self._buckets.for_key(r.id, r.rpm_limit, r.tpm_limit)
+            bucket.sync_observation(st.rpm_observed, st.observed_at)
             remaining = max(0.0, st.cooldown_until - now) if st.health == Health.COOLING else 0.0
             is_cooling = remaining > 0
             can_send = bucket.can_send(estimated_tokens)

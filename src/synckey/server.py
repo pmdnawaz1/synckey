@@ -60,10 +60,26 @@ class Attempt:
 
 
 def estimate_tokens(body: dict) -> int:
-    try:
-        return max(1, len(orjson.dumps(body)) // 4)
-    except Exception:
-        return 0
+    """Approximate text and tool JSON separately from image payloads."""
+    images = 0
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        normalized = []
+        for message in messages:
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                normalized.append(message)
+                continue
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("image_url", "input_image", "image"):
+                    # Resolution and provider tokenization are unknown at this point.
+                    images += 1
+                else:
+                    parts.append(part)
+            normalized.append({**message, "content": parts})
+        body = {**body, "messages": normalized}
+    return max(1, len(orjson.dumps(body)) // 4) + 1024 * images
 
 
 def plan_attempts(

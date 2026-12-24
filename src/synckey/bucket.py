@@ -40,6 +40,7 @@ class Bucket:
     # Rolling request count in the last 60s for emission-rate tracking.
     _window: deque[float] = field(default_factory=deque, init=False, repr=False)
     _consecutive_ok: int = field(default=0, init=False, repr=False)
+    _learned_until: float = field(default=0, init=False, repr=False)
     _ceiling: float | None = field(default=None, init=False, repr=False)
     _declared: tuple[float | None, float | None] = field(default=(None, None), init=False, repr=False)
 
@@ -91,11 +92,27 @@ class Bucket:
         if self.tpm_cap is not None and estimated_tokens:
             self._tok_tokens = max(0.0, self._tok_tokens - estimated_tokens)
 
+    def sync_observation(self, rpm: float | None, observed_at: float) -> None:
+        """Reuse recent 429 observations without exceeding a configured cap."""
+        expires = observed_at + 86400
+        declared = self._declared[0]
+        if self._learned_until and expires <= time.time():
+            self.rpm_cap = declared
+            self._ceiling = None
+            self._learned_until = 0
+        if rpm and rpm > 0 and expires > time.time() and expires != self._learned_until:
+            self._learned_until = expires
+            self._ceiling = rpm
+            self.rpm_cap = min(self.rpm_cap or rpm, rpm * 0.8)
+            self._req_tokens = min(self._req_tokens, max(1, self.rpm_cap))
+
     def on_success(self) -> None:
         self._consecutive_ok += 1
         if self._consecutive_ok >= 20 and self.rpm_cap is not None:
             grown = self.rpm_cap * 1.1
             self.rpm_cap = min(grown, self._ceiling) if self._ceiling is not None else grown
+            if self._declared[0]:
+                self.rpm_cap = min(self.rpm_cap, self._declared[0])
             self._consecutive_ok = 0
 
     def on_rate_limit(self, retry_after: float | None, rpm_observed: float | None = None) -> None:

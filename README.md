@@ -425,6 +425,18 @@ modes reject worker counts other than one.
 
 ---
 
+## Request limits
+
+SyncKey estimates text and tool definitions from their JSON size and budgets
+1,024 tokens per image content part. This is an estimate. Provider accounting
+can vary with image dimensions and detail. The gateway still applies the raw
+body size limit to the full upload.
+
+Custom providers can set `max_request_tokens`, `request_limit_note` and
+`strip_assistant_reasoning`. After a 429, SyncKey reuses the observed RPM
+for up to 24 hours, starting at 80% and relaxing after successful requests.
+A configured RPM limit remains the ceiling.
+
 ## Live routing updates
 
 The gateway checks defaults, aliases, routing preferences, tier overrides and
