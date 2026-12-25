@@ -3,6 +3,14 @@ name: Release to PyPI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "CONTRIBUTING.md"
+      - "requirements-docs.txt"
+      - "zensical.toml"
+      - ".github/workflows/docs.yml"
+      - "examples/queued_chat.py"
   workflow_dispatch:
     inputs:
       bump:

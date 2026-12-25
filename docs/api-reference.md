@@ -1,70 +1,70 @@
 ---
 title: API reference
-description: Find gateway endpoints and see how deferred requests work.
-section: Reference
-nav_order: 40
+description: Look up gateway endpoints, request headers, and HTTP status codes.
 ---
 
-The gateway runs at `http://localhost:8787` by default. Send your unified key as `Authorization: Bearer YOUR_SYNCKEY_KEY` for every endpoint except `/healthz`.
+Use `http://127.0.0.1:8787` as the base URL for raw HTTP calls with the default settings. Use `http://127.0.0.1:8787/v1` for OpenAI-compatible SDKs.
+
+## Endpoints
 
 | Method | Path | What it does |
 | --- | --- | --- |
-| GET | `/healthz` | Check whether the gateway is up. |
-| GET | `/v1/models` | List models. |
-| POST | `/v1/chat/completions` | Send chat messages. Set `stream` to `true` for streaming. |
-| POST | `/v1/embeddings` | Turn input into vectors. |
-| POST | `/v1/completions` | Send a legacy text completion request. |
-| POST | `/v1/audio/transcriptions` | Turn audio into text. |
-| GET | `/v1/status` | Read live key health, RPM and recent traffic. |
-| GET | `/v1/usage` | Check usage totals. |
-| GET | `/v1/events` | Read recent routing events. |
-| GET | `/v1/requests/{id}` | Check a deferred request. |
+| GET | `/healthz` | Reports gateway health, provider IDs, indexed model count, and key counts. |
+| GET | `/v1/status` | Inspect live gateway status with the unified key. |
+| GET | `/v1/models` | Lists indexed model and provider pairs, including known tier labels. |
+| POST | `/v1/chat/completions` | Sends chat messages. Supports streaming with `"stream": true`. |
+| POST | `/v1/embeddings` | Forwards supported embedding inputs. |
+| POST | `/v1/completions` | Forwards legacy text completion prompts. Supports streaming when the provider does. |
+| POST | `/v1/audio/transcriptions` | Accepts multipart audio and returns a transcription. |
+| GET | `/v1/requests/{id}` | Returns the state or result of a deferred request. |
+| POST | `/v1/batches` | Submit a [batch](batches.md). |
+| GET | `/v1/batches/{id}` | Page through results and errors. |
+| GET | `/v1/traces/{id}` | Inspect attempts for a request ID. |
+| GET | `/v1/usage` | Returns recorded totals for requests, errors, tokens, audio duration, and estimated cost. |
+| GET | `/v1/events?limit=50` | Lists recent routing and key events. |
 
-## Transcribe audio
+Use an application key for inference, models and its own jobs and traces. [Batch submission and polling](batches.md) require batch permission. Status, usage, events, metrics and administrative routes require the setup key.
 
-Send a multipart form with a file and a transcription model supported by one of your configured providers. This example uses OpenAI.
+## Request headers
 
-```bash
-curl http://localhost:8787/v1/audio/transcriptions \
-  -H 'Authorization: Bearer YOUR_SYNCKEY_KEY' \
-  -F 'model=openai/whisper-1' \
-  -F 'file=@recording.wav'
-```
+| Header | When to send it |
+| --- | --- |
+| `Authorization: Bearer YOUR_SYNCKEY_KEY` | All listed endpoints except `/healthz`. |
+| `Content-Type: application/json` | Chat, embeddings, and legacy completion POSTs. |
+| `X-Synckey-Defer: true` or `Prefer: respond-async` | Allow [queued responses](deferred-requests.md) for non-streaming JSON when capacity runs out. |
+| `X-Provider: PROVIDER_ID` | Optionally prefer a provider for JSON requests or pin one for transcription. |
+| `X-Quality-Floor: TIER` | Optionally set the model substitution floor on JSON requests. Use `frontier`, `high`, `mid`, or `low`. |
 
-## Check a deferred request
+For multipart requests, let your HTTP client set the content type and boundary. See [Audio transcription](transcription.md).
 
-By default JSON requests wait up to 30 seconds for capacity. Set `capacity_wait` under `[gateway]` to change this. If the wait would exceed the limit, retry after the number of seconds in the HTTP 429 `Retry-After` header.
+## JSON bodies
 
-Clients upgrading from v0.2.3 must add `X-Synckey-Defer: true` or `Prefer: respond-async` to opt into queueing. This applies to non-streaming JSON requests when the queue is enabled. A ready key still serves the request immediately.
-
-If the gateway returns HTTP 202 with a `result_url`, wait the number of seconds in `retry_after` and send an authenticated GET to that URL. A 202 means the request is still waiting or running. A 200 contains the finished JSON response.
-
-## Submit and collect a batch
-
-Use the setup key or an application key issued with `synckey clients create NAME --batch`.
-Batch submission uses inline JSON. The queue must be enabled.
+Chat requests accept an OpenAI-style `messages` array. An explicit `model` is recommended unless you configured a default. Embeddings accept `input`, and legacy completions accept `prompt`. Provider-specific options are subject to the upstream API and model.
 
 ```bash
-curl -s http://127.0.0.1:8787/v1/batches \
-  -H "Authorization: Bearer $SYNCKEY_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"requests":[
-    {"custom_id":"a","url":"/v1/chat/completions","body":{"model":"groq/llama-3.3-70b-versatile","messages":[{"role":"user","content":"Summarize snow in one word."}]}},
-    {"custom_id":"b","url":"/v1/embeddings","body":{"model":"openai/text-embedding-3-small","input":"snow"}}
-  ]}'
+curl -i http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer ${SYNCKEY_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"default","messages":[{"role":"user","content":"Hello!"}],"stream":false}'
 ```
 
-Submit 1–1,000 items within the configured request size and queue capacity.
-Each item needs a unique `custom_id` and a non-streaming `body` with a model.
-The default method is POST. Supported paths are chat completions, completions
-and embeddings. Validation is atomic. Each item runs independently after admission.
+Swap in an embedding model your account has access to when using `/v1/embeddings`. For example, send `{"model":"EMBEDDING_MODEL_ID","input":"hello"}` to that endpoint.
 
-HTTP 202 includes `id`, `total` and `result_url`. Poll `GET /v1/batches/{id}`
-with the same credential. Use `offset` and `limit` to page through items
-(default 50, maximum 100). The response includes status counts and item results.
-HTTP 202 means work remains. HTTP 200 means every item is terminal. Check each
-item for a response or error. The result TTL starts when the last item finishes.
-Queued inputs and completed results are stored in the local SQLite database.
+## Responses and errors
+
+| Status | Meaning |
+| --- | --- |
+| 200 | Success. Typical JSON responses use the upstream format. Active streams send chunks. |
+| 202 | Queued or running. Send an authenticated GET to `result_url`. |
+| 400 | Invalid body, missing model and default, or a request the upstream rejected. |
+| 401 | The gateway could not authenticate the request, or an upstream authentication error was returned. Check the response and key state. |
+| 402 | Eligible routes exceed a configured spending limit. |
+| 404 | The model could not be routed, the upstream did not find it, or the deferred ID is unknown or expired. |
+| 413 | The body exceeded a gateway limit or the request exceeded a provider's request limit. |
+| 429 | Rate limited or queue full. Use `Retry-After` when supplied. |
+| 503 | The route has no usable key or the upstream is unavailable. |
+
+Gateway-generated errors use an `error` object with a `message` and `type`. Some upstream errors pass through in the upstream format. Use the HTTP status and response body together for diagnostics.
 
 ## Trace a request
 

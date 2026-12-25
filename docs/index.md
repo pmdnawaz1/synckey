@@ -1,12 +1,28 @@
----
-title: Overview
-description: Use one local gateway to connect your app to multiple AI providers.
-section: Get started
-nav_order: 10
----
+# One gateway for your AI providers
 
-synckey is a gateway for AI APIs. Your app sends requests to one OpenAI-compatible URL using one synckey key. synckey uses the provider keys you configure to send those requests upstream.
+Point your app at synckey with one API key. It selects an eligible provider key, tracks rate limits and can **queue background requests** until capacity returns.
 
-If a provider rate-limits a key, synckey can try another eligible key. You can also configure it to use other providers or model tiers. When eligible keys are cooling down, some requests can wait in a queue.
+[Send your first request](quickstart.md){ .md-button .md-button--primary }
+[Queue a request](deferred-requests.md){ .md-button }
 
-Start with [Quickstart](quickstart.html) to install synckey and send your first request.
+## What happens when keys are busy?
+
+Interactive calls wait up to 30 seconds by default when a slot is expected soon. For background work, add `X-Synckey-Defer: true` to a non-streaming JSON request. Check the HTTP status before reading the response.
+
+| Status | What your app should do |
+| --- | --- |
+| **200 OK** | Use the answer immediately. |
+| **202 Accepted** | Save `result_url`. [Poll for the answer](deferred-requests.md#collect-the-answer) without resending the prompt. |
+| **429 Too Many Requests** | Check `Retry-After` before retrying. No job ID was issued. |
+
+## Find a guide
+
+| I want to… | Start here |
+| --- | --- |
+| Connect an app | [Python, JavaScript and LangChain](clients.md) · [Audio transcription](transcription.md) |
+| Process background work | [Queued responses](deferred-requests.md) · [Batch jobs](batches.md) |
+| Manage capacity | [Provider keys and limits](providers.md) · [Model fallback](routing.md) |
+| Run the gateway | [Deployment and monitoring](deployment.md) · [Configuration](configuration.md) |
+| Diagnose a failure | [Troubleshooting](troubleshooting.md) · [OpenCode and request limits](opencode-and-request-limits.md) |
+| Look up a command or endpoint | [CLI](cli-reference.md) · [HTTP API](api-reference.md) |
+| Work on synckey | [Developer setup](development.md) · [Request lifecycle](architecture.md) |

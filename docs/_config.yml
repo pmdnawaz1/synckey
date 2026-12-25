@@ -1,6 +1,0 @@
-title: synckey
-defaults:
-  - scope:
-      path: ""
-    values:
-      layout: documentation

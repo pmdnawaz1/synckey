@@ -1,0 +1,51 @@
+[project]
+site_name = "synckey"
+site_description = "Route OpenAI-compatible requests, manage provider keys and collect queued responses."
+site_url = "https://pmdnawaz1.github.io/synckey/"
+repo_url = "https://github.com/pmdnawaz1/synckey"
+repo_name = "pmdnawaz1/synckey"
+use_directory_urls = false
+extra_css = ["assets/guide.css"]
+nav = [
+  { "Overview" = "index.md" },
+  { "Quickstart" = "quickstart.md" },
+  { "Queued responses" = "deferred-requests.md" },
+  { "Batch jobs" = "batches.md" },
+  { "Connect" = [
+    { "SDKs and clients" = "clients.md" },
+    { "Providers and keys" = "providers.md" },
+    { "Models and routing" = "routing.md" },
+    { "Audio transcription" = "transcription.md" }
+  ] },
+  { "Operate" = [
+    { "Deployment" = "deployment.md" },
+    { "Troubleshooting" = "troubleshooting.md" },
+    { "OpenCode and limits" = "opencode-and-request-limits.md" }
+  ] },
+  { "Reference" = [
+    { "HTTP API" = "api-reference.md" },
+    { "CLI commands" = "cli-reference.md" },
+    { "Configuration" = "configuration.md" }
+  ] },
+  { "Contribute" = [
+    { "Developer setup" = "development.md" },
+    { "Architecture" = "architecture.md" }
+  ] }
+]
+
+[project.theme]
+logo = "assets/mark.svg"
+favicon = "assets/mark.svg"
+features = ["content.code.copy", "navigation.expand", "navigation.sections", "navigation.footer", "navigation.top", "search.highlight", "toc.follow"]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to light mode"
