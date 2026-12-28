@@ -425,19 +425,24 @@ def run(client, interval: float, *, local: bool = False):
         return Panel(table, title="Provider health · last 1,000 attempts")
 
     def _keys_panel(data) -> Panel:
+        all_keys = data["keys"] + data.get("disabled", [])
+        show_label = any(k.get("label") for k in all_keys)
         t = Table(show_header=True, header_style="bold", expand=True, box=None)
-        for col in ("#", "provider", "label", "health", "rpm", "reqs", "errs", "429", "tok", "ms", "cost"):
+        cols = ("#", "provider", "label", "health", "rpm", "reqs", "errs", "429", "tok", "ms", "cost") if show_label else (
+            "#", "provider", "health", "rpm", "reqs", "errs", "429", "tok", "ms", "cost"
+        )
+        for col in cols:
             t.add_column(col)
-        for i, k in enumerate(data["keys"] + data.get("disabled", [])):
+        for i, k in enumerate(all_keys):
             if k.get("health") == "DISABLED":
                 ht = Text("DISABLED", style="dim")
             else:
                 ht = health_text(Health[k["health"]], k.get("cooldown", 0.0))
             avg_ms = f"{k['avg_latency']:.0f}" if k.get("avg_latency") else "—"
-            t.add_row(
-                str(k["id"]),
-                Text(k["provider"]),
-                Text(k.get("label") or ""),
+            row = [str(k["id"]), Text(k["provider"])]
+            if show_label:
+                row.append(Text(k.get("label") or ""))
+            row.extend([
                 ht,
                 str(k.get("rpm", 0)),
                 str(k.get("requests", 0)),
@@ -446,6 +451,9 @@ def run(client, interval: float, *, local: bool = False):
                 fmt_num(k.get("tokens", 0)),
                 avg_ms,
                 fmt_cost(k.get("cost")),
+            ])
+            t.add_row(
+                *row,
                 style="reverse" if view == "keys" and i == selected else None,
             )
         return Panel(t, title="Keys (analytics)")

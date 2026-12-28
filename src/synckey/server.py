@@ -311,16 +311,16 @@ def create_app(ctx: Context | None = None) -> FastAPI:
             row_stats = stats.get(key.id, {})
             if not key.enabled:
                 disabled.append({
-                    "id": key.id, "provider": key.provider, "label": key.label,
-                    "hint": key.hint, "health": "DISABLED", "cooldown": 0.0,
+                    "id": key.id, "provider": key.provider,
+                    "health": "DISABLED", "cooldown": 0.0,
                     "rpm": 0, **row_stats,
                 })
                 continue
             state = ctx.states.get(key.id)
             health = Health.LIVE if state.is_available() else state.health
             keys.append({
-                "id": key.id, "provider": key.provider, "label": key.label,
-                "hint": key.hint, "health": health.name,
+                "id": key.id, "provider": key.provider,
+                "health": health.name,
                 "cooldown": state.cooldown_remaining(), "rpm": ctx.pool.rpm(key.id),
                 **row_stats,
             })
