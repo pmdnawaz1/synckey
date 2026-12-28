@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS keys (
     provider   TEXT    NOT NULL,
     label      TEXT    NOT NULL,
     secret     BLOB    NOT NULL,
+    hint       TEXT    NOT NULL DEFAULT '',
     enabled    INTEGER NOT NULL DEFAULT 1,
     weight     INTEGER NOT NULL DEFAULT 1,
     rpm_limit  REAL,
@@ -136,6 +137,7 @@ class KeyRecord:
     rpm_limit: float | None
     tpm_limit: float | None
     created_at: float
+    hint: str = ""
 
 
 def sha256(text: str) -> str:
@@ -166,6 +168,9 @@ class Database:
             columns = self.conn.execute("PRAGMA table_info(usage)").fetchall()
             if not any(column["name"] == "audio_seconds" for column in columns):
                 self.conn.execute("ALTER TABLE usage ADD COLUMN audio_seconds REAL")
+            key_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(keys)").fetchall()}
+            if "hint" not in key_cols:
+                self.conn.execute("ALTER TABLE keys ADD COLUMN hint TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self.conn.close()
@@ -204,11 +209,12 @@ class Database:
         weight: int = 1,
         rpm_limit: float | None = None,
         tpm_limit: float | None = None,
+        hint: str = "",
     ) -> int:
         cur = self.conn.execute(
-            "INSERT INTO keys(provider, label, secret, weight, rpm_limit, tpm_limit, created_at) "
-            "VALUES(?,?,?,?,?,?,?)",
-            (provider, label, secret, weight, rpm_limit, tpm_limit, time.time()),
+            "INSERT INTO keys(provider, label, secret, hint, weight, rpm_limit, tpm_limit, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (provider, label, secret, hint, weight, rpm_limit, tpm_limit, time.time()),
         )
         self.conn.commit()
         return int(cur.lastrowid)
@@ -218,9 +224,10 @@ class Database:
         self.conn.commit()
         return cur.rowcount > 0
 
-    def set_key_enabled(self, key_id: int, enabled: bool) -> None:
-        self.conn.execute("UPDATE keys SET enabled=? WHERE id=?", (1 if enabled else 0, key_id))
+    def set_key_enabled(self, key_id: int, enabled: bool) -> bool:
+        cur = self.conn.execute("UPDATE keys SET enabled=? WHERE id=?", (1 if enabled else 0, key_id))
         self.conn.commit()
+        return cur.rowcount > 0
 
     def set_key_limits(self, key_id: int, rpm: float | None, tpm: float | None) -> None:
         self.conn.execute(
@@ -254,6 +261,7 @@ class Database:
                 rpm_limit=r["rpm_limit"],
                 tpm_limit=r["tpm_limit"],
                 created_at=r["created_at"],
+                hint=r["hint"] if "hint" in r.keys() else "",
             )
             for r in self.conn.execute(sql, params).fetchall()
         ]
@@ -264,23 +272,76 @@ class Database:
         ).fetchall()
         return [r["provider"] for r in rows]
 
-    def key_stats(self) -> dict[int, dict]:
-        """Per-key request/error/token/cost totals from usage log."""
+    def key_stats(self, since: float | None = None) -> dict[int, dict]:
+        """Per-key analytics totals from the usage log."""
+        where = "WHERE key_id IS NOT NULL"
+        params: list = []
+        if since is not None:
+            where += " AND ts>=?"
+            params.append(since)
         rows = self.conn.execute(
-            "SELECT key_id, COUNT(*) reqs, "
-            "SUM(CASE WHEN status_code>=400 OR error IS NOT NULL THEN 1 ELSE 0 END) errs, "
-            "SUM(total_tokens) tokens, SUM(cost_usd) cost "
-            "FROM usage WHERE key_id IS NOT NULL GROUP BY key_id"
+            f"SELECT key_id, COUNT(*) reqs, "
+            f"SUM(CASE WHEN status_code>=200 AND status_code<400 AND error IS NULL THEN 1 ELSE 0 END) ok, "
+            f"SUM(CASE WHEN status_code>=400 OR error IS NOT NULL THEN 1 ELSE 0 END) errs, "
+            f"SUM(CASE WHEN status_code=429 THEN 1 ELSE 0 END) rate_limits, "
+            f"SUM(CASE WHEN status_code IN (401,403) THEN 1 ELSE 0 END) auth_errors, "
+            f"SUM(prompt_tokens) prompt_tokens, SUM(completion_tokens) completion_tokens, "
+            f"SUM(total_tokens) tokens, SUM(audio_seconds) audio_seconds, "
+            f"SUM(cost_usd) cost, AVG(NULLIF(latency_ms, 0)) avg_latency, "
+            f"MAX(ts) last_used "
+            f"FROM usage {where} GROUP BY key_id",
+            params,
         ).fetchall()
-        return {
-            r["key_id"]: {
-                "requests": r["reqs"],
-                "errors": r["errs"] or 0,
-                "tokens": r["tokens"] or 0,
-                "cost": r["cost"] or 0.0,
-            }
-            for r in rows
+        err_rows = self.conn.execute(
+            f"SELECT key_id, error, status_code, ts FROM usage "
+            f"WHERE id IN ("
+            f"  SELECT MAX(id) FROM usage {where} AND (status_code>=400 OR error IS NOT NULL) "
+            f"  GROUP BY key_id"
+            f")",
+            params,
+        ).fetchall()
+        last_err = {
+            r["key_id"]: (r["error"] or f"HTTP {r['status_code']}").replace("\n", " ").strip()[:100]
+            for r in err_rows
         }
+        out: dict[int, dict] = {}
+        for r in rows:
+            reqs = r["reqs"] or 0
+            errs = r["errs"] or 0
+            out[r["key_id"]] = {
+                "requests": reqs,
+                "ok": r["ok"] or 0,
+                "errors": errs,
+                "error_rate": (errs / reqs) if reqs else 0.0,
+                "rate_limits": r["rate_limits"] or 0,
+                "auth_errors": r["auth_errors"] or 0,
+                "prompt_tokens": r["prompt_tokens"] or 0,
+                "completion_tokens": r["completion_tokens"] or 0,
+                "tokens": r["tokens"] or 0,
+                "audio_seconds": r["audio_seconds"] or 0.0,
+                "cost": r["cost"] if r["cost"] is not None else 0.0,
+                "avg_latency": float(r["avg_latency"] or 0.0),
+                "last_used": r["last_used"],
+                "last_error": last_err.get(r["key_id"], ""),
+            }
+        return out
+
+    def key_model_stats(self, key_id: int, since: float | None = None) -> list[sqlite3.Row]:
+        """Per-model analytics breakdown for a single key."""
+        where = "WHERE key_id=?"
+        params: list = [key_id]
+        if since is not None:
+            where += " AND ts>=?"
+            params.append(since)
+        return self.conn.execute(
+            f"SELECT model, tier, COUNT(*) requests, "
+            f"SUM(CASE WHEN status_code>=400 OR error IS NOT NULL THEN 1 ELSE 0 END) errors, "
+            f"SUM(CASE WHEN status_code=429 THEN 1 ELSE 0 END) rate_limits, "
+            f"SUM(total_tokens) tokens, SUM(audio_seconds) audio_seconds, "
+            f"SUM(cost_usd) cost, AVG(NULLIF(latency_ms, 0)) avg_latency, MAX(ts) last_used "
+            f"FROM usage {where} GROUP BY model ORDER BY requests DESC, tokens DESC",
+            params,
+        ).fetchall()
 
     # events
     def record_event(

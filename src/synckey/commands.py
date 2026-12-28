@@ -84,7 +84,8 @@ def doctor(url: str = None):
             online = response.is_success and response.json().get("status") == "ok"
         except (httpx.HTTPError, ValueError, AttributeError):
             online = False
-        typer.echo(f"Database healthy={integrity} initialized={bool(ctx.unified_key_hash())}")
+        hint = ctx.db.get_meta("unified_key_hint") or "(hint not recorded yet)"
+        typer.echo(f"Database healthy={integrity} initialized={bool(ctx.unified_key_hash())} key_hint={hint}")
         typer.echo(f"Enabled keys={len(keys)} unreadable IDs={bad} gateway reachable={online}")
         if bad or not (keys and integrity and ctx.unified_key_hash() and online):
             raise typer.Exit(1)

@@ -27,38 +27,57 @@ TIER_BY_NAME = {v: k for k, v in TIER_NAMES.items()}
 # gpt-4o-mini must come before gpt-4o to avoid premature match.
 _PATTERNS: list[tuple[re.Pattern, int]] = [
     (re.compile(r"claude-opus",         re.I), FRONTIER),
+    (re.compile(r"gpt-5-nano",          re.I), LOW),
+    (re.compile(r"gpt-5-mini",          re.I), MID),
     (re.compile(r"gpt-5",               re.I), FRONTIER),
-    (re.compile(r"^o3",                 re.I), FRONTIER),
+    (re.compile(r"(?:^|/)o3-mini",      re.I), MID),
+    (re.compile(r"(?:^|/)o4-mini",      re.I), MID),
+    (re.compile(r"(?:^|/)o3",           re.I), FRONTIER),
+    (re.compile(r"gemini-3-pro",        re.I), FRONTIER),
     (re.compile(r"gemini-2\.5-pro",     re.I), FRONTIER),
     (re.compile(r"grok-3",              re.I), FRONTIER),
     (re.compile(r"magistral",           re.I), FRONTIER),
 
     (re.compile(r"claude-sonnet",       re.I), HIGH),
-    (re.compile(r"gpt-4\.1(?!-mini)",   re.I), HIGH),
-    (re.compile(r"gpt-4o(?!-mini)",     re.I), HIGH),
-    (re.compile(r"^o1",                 re.I), HIGH),
+    (re.compile(r"gpt-4\.1-nano",       re.I), LOW),
+    (re.compile(r"gpt-4\.1-mini",       re.I), MID),
+    (re.compile(r"gpt-4\.1",            re.I), HIGH),
+    (re.compile(r"gpt-4o-mini",         re.I), MID),
+    (re.compile(r"gpt-4o",              re.I), HIGH),
+    (re.compile(r"(?:^|/)o1-mini",      re.I), MID),
+    (re.compile(r"(?:^|/)o1",           re.I), HIGH),
     (re.compile(r"gemini-2\.0-pro",     re.I), HIGH),
     (re.compile(r"gemini-1\.5-pro",     re.I), HIGH),
     (re.compile(r"mistral-large",       re.I), HIGH),
     (re.compile(r"grok-2",              re.I), HIGH),
     (re.compile(r"deepseek-r1",         re.I), HIGH),
+    (re.compile(r"deepseek-reasoner",   re.I), HIGH),
+    (re.compile(r"deepseek-v3",         re.I), HIGH),
+    (re.compile(r"gpt-oss-120b",        re.I), HIGH),
+    (re.compile(r"kimi-k2",             re.I), HIGH),
 
     (re.compile(r"claude-haiku",        re.I), MID),
-    (re.compile(r"gpt-4o-mini",         re.I), MID),
-    (re.compile(r"gpt-4\.1-mini",       re.I), MID),
+    (re.compile(r"gemini-2\.5-flash-lite", re.I), LOW),
+    (re.compile(r"gemini-2\.5-flash",   re.I), MID),
+    (re.compile(r"gemini-2\.0-flash-lite", re.I), LOW),
     (re.compile(r"gemini-2\.0-flash",   re.I), MID),
     (re.compile(r"gemini-flash",        re.I), MID),
+    (re.compile(r"llama-4-maverick",    re.I), HIGH),
+    (re.compile(r"llama-4-scout",       re.I), MID),
     (re.compile(r"llama-3\.3-70b",      re.I), MID),
     (re.compile(r"llama-3\.1-70b",      re.I), MID),
     (re.compile(r"llama-3-70b",         re.I), MID),
     (re.compile(r"mistral-medium",      re.I), MID),
+    (re.compile(r"mistral-small",       re.I), MID),
     (re.compile(r"codestral",           re.I), MID),
     (re.compile(r"deepseek-chat",       re.I), MID),
     (re.compile(r"command-r-plus",      re.I), MID),
     (re.compile(r"command-r(?!-plus)",  re.I), MID),
+    (re.compile(r"qwen3?-32b",          re.I), MID),
     (re.compile(r"qwen-72b",            re.I), MID),
     (re.compile(r"mixtral",             re.I), MID),
     (re.compile(r"llama3\.1-70b",       re.I), MID),
+    (re.compile(r"gpt-oss-20b",         re.I), LOW),
 
     (re.compile(r"gemma",               re.I), LOW),
     (re.compile(r"llama-3\.1-8b",       re.I), LOW),
@@ -80,19 +99,32 @@ _PRICES: list[tuple[re.Pattern, tuple[float, float]]] = [
     (re.compile(r"claude-sonnet",       re.I), ( 3.00, 15.00)),
     (re.compile(r"claude-haiku-4-5",    re.I), ( 0.80,  4.00)),
     (re.compile(r"claude-haiku",        re.I), ( 0.80,  4.00)),
-    (re.compile(r"gpt-5",               re.I), (10.00, 40.00)),
+    (re.compile(r"gpt-5-nano",          re.I), ( 0.05,  0.40)),
+    (re.compile(r"gpt-5-mini",          re.I), ( 0.25,  2.00)),
+    (re.compile(r"gpt-5",               re.I), ( 1.25, 10.00)),
+    (re.compile(r"gpt-4\.1-nano",       re.I), ( 0.10,  0.40)),
     (re.compile(r"gpt-4\.1-mini",       re.I), ( 0.40,  1.60)),
     (re.compile(r"gpt-4\.1",            re.I), ( 2.00,  8.00)),
     (re.compile(r"gpt-4o-mini",         re.I), ( 0.15,  0.60)),
     (re.compile(r"gpt-4o",              re.I), ( 5.00, 15.00)),
-    (re.compile(r"^o3",                 re.I), (10.00, 40.00)),
-    (re.compile(r"^o1-mini",            re.I), ( 3.00, 12.00)),
-    (re.compile(r"^o1",                 re.I), (15.00, 60.00)),
-    (re.compile(r"gemini-2\.5-pro",     re.I), ( 3.50, 10.50)),
+    (re.compile(r"(?:^|/)o3-mini",      re.I), ( 1.10,  4.40)),
+    (re.compile(r"(?:^|/)o4-mini",      re.I), ( 1.10,  4.40)),
+    (re.compile(r"(?:^|/)o3",           re.I), (10.00, 40.00)),
+    (re.compile(r"(?:^|/)o1-mini",      re.I), ( 3.00, 12.00)),
+    (re.compile(r"(?:^|/)o1",           re.I), (15.00, 60.00)),
+    (re.compile(r"gemini-3-pro",        re.I), ( 2.00, 12.00)),
+    (re.compile(r"gemini-2\.5-pro",     re.I), ( 1.25, 10.00)),
+    (re.compile(r"gemini-2\.5-flash-lite", re.I), ( 0.10,  0.40)),
+    (re.compile(r"gemini-2\.5-flash",   re.I), ( 0.30,  2.50)),
+    (re.compile(r"gemini-2\.0-flash-lite", re.I), ( 0.075, 0.30)),
     (re.compile(r"gemini-2\.0-flash",   re.I), ( 0.10,  0.40)),
     (re.compile(r"gemini-flash",        re.I), ( 0.10,  0.40)),
     (re.compile(r"gemini-1\.5-pro",     re.I), ( 3.50, 10.50)),
     (re.compile(r"gemini-1\.5-flash",   re.I), ( 0.075, 0.30)),
+    (re.compile(r"gpt-oss-120b",        re.I), ( 0.15,  0.60)),
+    (re.compile(r"gpt-oss-20b",         re.I), ( 0.075, 0.30)),
+    (re.compile(r"llama-4-maverick",    re.I), ( 0.20,  0.60)),
+    (re.compile(r"llama-4-scout",       re.I), ( 0.11,  0.34)),
     (re.compile(r"llama-3\.3-70b",      re.I), ( 0.59,  0.79)),
     (re.compile(r"llama-3\.1-70b",      re.I), ( 0.52,  0.75)),
     (re.compile(r"llama-3\.1-8b",       re.I), ( 0.05,  0.08)),
@@ -100,9 +132,14 @@ _PRICES: list[tuple[re.Pattern, tuple[float, float]]] = [
     (re.compile(r"llama3\.1-8b",        re.I), ( 0.05,  0.08)),
     (re.compile(r"mistral-large",       re.I), ( 3.00,  9.00)),
     (re.compile(r"mistral-medium",      re.I), ( 2.70,  8.10)),
+    (re.compile(r"mistral-small",       re.I), ( 0.10,  0.30)),
     (re.compile(r"codestral",           re.I), ( 0.30,  0.90)),
     (re.compile(r"deepseek-r1",         re.I), ( 0.55,  2.19)),
+    (re.compile(r"deepseek-reasoner",   re.I), ( 0.55,  2.19)),
+    (re.compile(r"deepseek-v3",         re.I), ( 0.27,  1.10)),
     (re.compile(r"deepseek-chat",       re.I), ( 0.27,  1.10)),
+    (re.compile(r"kimi-k2",             re.I), ( 0.60,  2.50)),
+    (re.compile(r"qwen3?-32b",          re.I), ( 0.29,  0.59)),
     (re.compile(r"command-r-plus",      re.I), ( 2.50, 10.00)),
     (re.compile(r"command-r",           re.I), ( 0.15,  0.60)),
     (re.compile(r"grok-3",              re.I), ( 3.00, 15.00)),
@@ -154,26 +191,40 @@ def exact_price(model):
 
 def model_tier(model: str) -> int | None:
     """Return the capability tier for a model name, or None if unknown."""
+    tier, _ = model_tier_info(model)
+    return tier
+
+
+def model_tier_info(model: str) -> tuple[int | None, str]:
+    """Return (tier, source) where source is manual | catalog | auto | unknown."""
     key = model.lower()
     if key in _tier_overrides:
-        return _tier_overrides[key]
+        return _tier_overrides[key], "manual"
     if key in _derived:
-        return _derived[key]
+        return _derived[key], "catalog"
     for rx, tier in _PATTERNS:
         if rx.search(model):
-            return tier
-    return None
+            return tier, "auto"
+    return None, "unknown"
 
 
 def model_price(model: str) -> tuple[float, float] | None:
     """Return (input, output) price in $/M tokens, or None if unknown."""
+    price, _ = model_price_info(model)
+    return price
+
+
+def model_price_info(model: str) -> tuple[tuple[float, float] | None, str]:
+    """Return ((input, output), source) where source is manual | catalog | auto | unknown."""
     key = model.lower()
-    if exact_price(key):
-        return exact_price(key)
+    if key in _price_overrides:
+        return _price_overrides[key], "manual"
+    if key in _catalog:
+        return _catalog[key], "catalog"
     for rx, price in _PRICES:
         if rx.search(model):
-            return price
-    return None
+            return price, "auto"
+    return None, "unknown"
 
 
 def cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float | None:

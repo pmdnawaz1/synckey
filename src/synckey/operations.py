@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 
 from .db import sha256
+from .logs import log_request_line
 
 current = ContextVar("gateway_request", default=None)
 INFERENCE = {"/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/audio/transcriptions"}
@@ -78,12 +79,14 @@ def attempt_started(attempt, model):
                                   "key_id": attempt.key_id, "status": 502})
 
 
-def outcome(status, cost, latency):
+def outcome(status, cost, latency, tokens: int = 0, error: str | None = None):
     trace = current.get()
     if not trace or not trace["attempts"]:
         return
     item = trace["attempts"][-1]
-    item.update(status=status, latency_ms=latency, cost_usd=cost)
+    item.update(status=status, latency_ms=latency, cost_usd=cost, tokens=tokens)
+    if error:
+        trace["error"] = error[:120]
     if cost and cost > 0:
         db = trace["_ctx"].db.conn
         day = datetime.now(timezone.utc).date().isoformat()
@@ -104,6 +107,19 @@ def finish(token, status):
         trace["status"] = trace["attempts"][-1]["status"]
     if ctx.settings.json_logs:
         print(json.dumps(trace, separators=(",", ":")), flush=True)
+    last_attempt = trace["attempts"][-1] if trace["attempts"] else {}
+    tokens = last_attempt.get("tokens")
+    log_request_line(
+        method=trace.get("method", "POST"),
+        path=trace["path"],
+        status=trace["status"],
+        elapsed_ms=trace["elapsed_ms"],
+        provider=last_attempt.get("provider"),
+        model=last_attempt.get("model") or trace.get("requested_model"),
+        key_id=last_attempt.get("key_id"),
+        tokens=tokens,
+        error=trace.get("error"),
+    )
     if trace["path"] not in INFERENCE or status == 401:
         return
     try:
@@ -119,9 +135,40 @@ class TraceMiddleware:
         self.app, self.ctx = app, ctx
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] not in INFERENCE:
+        if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        token = begin(self.ctx, scope["path"])
+        path = scope["path"]
+        method = scope.get("method", "GET")
+        is_inference = path in INFERENCE
+        if not is_inference:
+            started = time.perf_counter()
+            status = 500
+
+            async def wrapped_other(message):
+                nonlocal status
+                if message["type"] == "http.response.start":
+                    status = message["status"]
+                await send(message)
+
+            try:
+                await self.app(scope, receive, wrapped_other)
+            finally:
+                # Keep logs tiny: skip 2xx polling reads unless log_level=debug.
+                if (
+                    status >= 400
+                    or path.startswith("/v1/admin/")
+                    or (method == "POST" and path == "/v1/batches")
+                    or self.ctx.settings.log_level == "debug"
+                ):
+                    log_request_line(
+                        method=method,
+                        path=path,
+                        status=status,
+                        elapsed_ms=int((time.perf_counter() - started) * 1000),
+                    )
+            return
+        token = begin(self.ctx, path)
+        current.get()["method"] = method
         status = 500
 
         async def wrapped(message):

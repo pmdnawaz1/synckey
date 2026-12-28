@@ -48,7 +48,7 @@ class UsageWriter:
         error: str | None = None,
         audio_seconds: float | None = None,
     ) -> None:
-        outcome(status_code, cost_usd, latency_ms)
+        outcome(status_code, cost_usd, latency_ms, tokens=total_tokens, error=error)
         row = (
             time.time(),
             provider,

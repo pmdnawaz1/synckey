@@ -5,7 +5,8 @@ import logging
 import time
 from dataclasses import replace
 
-from .config import Settings
+from .config import Settings, home
+from .logs import prune_old_logs
 from .tiers import TIER_BY_NAME, load_overrides
 
 log = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ class Refresh:
         self.error = None
         self.task = None
         self.next_refresh = time.monotonic() + max(0, REFRESH_SECONDS - ctx.router.index_age())
+        self.next_log_prune = time.monotonic() + 3600
 
     def key_ids(self):
         return tuple(row[0] for row in self.ctx.db.conn.execute(
@@ -38,20 +40,22 @@ class Refresh:
         router = ctx.router
         fields = {name: getattr(settings, name) for name in LIVE_FIELDS}
         overrides = ctx.prefs.tier_overrides()
-        snapshot = (fields, overrides, ctx.prefs.aliases(), ctx.prefs.global_default(),
+        price_ov = ctx.prefs.price_overrides()
+        snapshot = (fields, overrides, price_ov, ctx.prefs.aliases(), ctx.prefs.global_default(),
                     ctx.prefs.provider_defaults())
         if snapshot == self.applied:
             return
         updated = replace(ctx.settings, **fields)
         # Validate the whole snapshot before publishing it in one event-loop turn.
-        aliases, default, defaults = snapshot[2:]
+        aliases, default, defaults = snapshot[3:]
         for mapping in (aliases, defaults):
             if not all(isinstance(v, str) for v in mapping.values()):
                 raise ValueError("Invalid routing preference")
         tiers = {**updated.tier_overrides, **overrides}
         if any(name.lower() not in TIER_BY_NAME for name in tiers.values()):
             raise ValueError("Invalid model tier")
-        load_overrides(tiers, updated.price_overrides)
+        prices = {**updated.price_overrides, **price_ov}
+        load_overrides(tiers, prices)
         router.set_preferences(aliases, default, defaults)
         ctx.settings = router.settings = updated
         ctx.pool.default_cooldown = updated.default_cooldown
@@ -78,6 +82,9 @@ class Refresh:
             self.task = None
         ctx.router.reload_cached_index()
         keys = self.key_ids()
+        if time.monotonic() >= self.next_log_prune:
+            self.next_log_prune = time.monotonic() + 3600
+            await asyncio.to_thread(prune_old_logs, home(), int(ctx.settings.log_retention_days))
         if keys != self.keys or (keys and time.monotonic() >= self.next_refresh):
             self.keys = keys
             self.next_refresh = time.monotonic() + REFRESH_SECONDS
