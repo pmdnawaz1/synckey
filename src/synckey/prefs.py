@@ -22,6 +22,7 @@ GLOBAL_DEFAULT = "global_default_model"
 PROVIDER_DEFAULTS = "provider_defaults"
 ALIASES = "aliases"
 TIER_OVERRIDES = "tier_overrides_db"
+PRICE_OVERRIDES = "price_overrides_db"
 
 
 class Prefs:
@@ -78,5 +79,29 @@ class Prefs:
         if model.lower() in t:
             del t[model.lower()]
             self.db.set_json(TIER_OVERRIDES, t)
+            return True
+        return False
+
+    def clear_tier_overrides(self) -> int:
+        t = self.tier_overrides()
+        n = len(t)
+        if n:
+            self.db.set_json(TIER_OVERRIDES, {})
+        return n
+
+    # price overrides
+    def price_overrides(self) -> dict[str, list[float]]:
+        return self.db.get_json(PRICE_OVERRIDES, {}) or {}
+
+    def set_price_override(self, model: str, input_price: float, output_price: float) -> None:
+        p = self.price_overrides()
+        p[model.lower()] = [float(input_price), float(output_price)]
+        self.db.set_json(PRICE_OVERRIDES, p)
+
+    def remove_price_override(self, model: str) -> bool:
+        p = self.price_overrides()
+        if model.lower() in p:
+            del p[model.lower()]
+            self.db.set_json(PRICE_OVERRIDES, p)
             return True
         return False

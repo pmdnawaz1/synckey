@@ -50,6 +50,10 @@ class Settings:
     live_prices: bool = False
     price_tiers: bool = False
     json_logs: bool = False
+    log_level: str = "info"
+    log_retention_days: int = 30
+    log_max_mb: float = 5.0
+    log_backups: int = 2
     budgets: dict = field(default_factory=dict)
     history_days: int = 0
     capacity_wait: float = 30.0
@@ -83,6 +87,16 @@ class Settings:
     def __post_init__(self) -> None:
         if self.strategy not in ("priority", "latency", "cost", "reliability"):
             raise ValueError("routing.strategy must be priority, latency, cost or reliability")
+        if not isinstance(self.log_level, str) or self.log_level.lower() not in (
+            "debug", "info", "warning", "error"
+        ):
+            raise ValueError("gateway.log_level must be debug, info, warning, or error")
+        if type(self.log_retention_days) is not int or not 0 <= self.log_retention_days <= 3650:
+            raise ValueError("gateway.log_retention_days must be an integer between 0 and 3650")
+        if type(self.log_max_mb) not in (int, float) or not math.isfinite(self.log_max_mb) or self.log_max_mb < 0.1:
+            raise ValueError("gateway.log_max_mb must be a number >= 0.1")
+        if type(self.log_backups) is not int or not 0 <= self.log_backups <= 50:
+            raise ValueError("gateway.log_backups must be an integer between 0 and 50")
         for name in ("live_prices", "price_tiers", "json_logs", "cross_provider_fallback",
                      "tier_fallback_enabled", "deferred_enabled"):
             if type(getattr(self, name)) is not bool:
@@ -146,6 +160,10 @@ class Settings:
             live_prices=tiers.get("live_prices", False),
             price_tiers=tiers.get("price_tiers", False),
             json_logs=gw.get("json_logs", False),
+            log_level=str(gw.get("log_level", cls.log_level)).lower(),
+            log_retention_days=gw.get("log_retention_days", cls.log_retention_days),
+            log_max_mb=gw.get("log_max_mb", cls.log_max_mb),
+            log_backups=gw.get("log_backups", cls.log_backups),
             budgets=data.get("budgets", {}),
             host=gw.get("host", cls.host),
             port=gw.get("port", cls.port),
@@ -167,9 +185,9 @@ class Settings:
             deferred_enabled=deferred.get("enabled", True),
             deferred_ttl=deferred.get("ttl", cls.deferred_ttl),
             deferred_poll=deferred.get("poll", cls.deferred_poll),
-              deferred_max_queue=deferred.get("max_queue", cls.deferred_max_queue),
-              deferred_max_queue_age=deferred.get("max_queue_age", cls.deferred_max_queue_age),
-          )
+            deferred_max_queue=deferred.get("max_queue", cls.deferred_max_queue),
+            deferred_max_queue_age=deferred.get("max_queue_age", cls.deferred_max_queue_age),
+        )
 
     def save(self) -> None:
         """Write current settings back to config.toml."""
@@ -180,6 +198,10 @@ class Settings:
         data.setdefault("tiers", {})["live_prices"] = self.live_prices
         data.setdefault("tiers", {})["price_tiers"] = self.price_tiers
         data.setdefault("gateway", {})["json_logs"] = self.json_logs
+        data.setdefault("gateway", {})["log_level"] = self.log_level.lower()
+        data.setdefault("gateway", {})["log_retention_days"] = self.log_retention_days
+        data.setdefault("gateway", {})["log_max_mb"] = self.log_max_mb
+        data.setdefault("gateway", {})["log_backups"] = self.log_backups
         data["budgets"] = self.budgets
         data.setdefault("gateway", {})["host"] = self.host
         data.setdefault("gateway", {})["port"] = self.port

@@ -18,12 +18,27 @@ from . import __version__, commands
 from .config import ensure_home, generate_unified_key, home
 from .context import Context
 from .db import sha256
+from .logs import format_bytes, log_storage_stats, prune_old_logs, read_log_lines
 from .state import Health
-from .tiers import TIER_BY_NAME, TIER_NAMES, model_tier
+from .tiers import (
+    TIER_BY_NAME,
+    TIER_NAMES,
+    model_price_info,
+    model_tier,
+    model_tier_info,
+)
+from .updates import check_for_update, format_update_markup, format_update_text
+
+
+def _help_epilog() -> str | None:
+    info = check_for_update(allow_network=False)
+    return format_update_text(info) if info else None
+
 
 app = typer.Typer(
     name="synckey",
     help="Merge every AI provider key behind one unified, OpenAI-compatible API key.",
+    epilog=_help_epilog(),
     no_args_is_help=False,
     add_completion=False,
 )
@@ -37,12 +52,19 @@ def synckey_main(ctx: typer.Context, guide: bool = typer.Option(False, "--guide"
         raise typer.Exit(0)
     if ctx.invoked_subcommand is not None:
         return
-    ctx.command.get_help(ctx)
+    console.print(ctx.command.get_help(ctx))
+    upd = check_for_update(allow_network=True)
+    if upd:
+        console.print(f"\n{format_update_markup(upd)}")
 
 
 config_app = typer.Typer(help="View and edit routing preferences (defaults, aliases).")
 app.add_typer(config_app, name="config")
-tier_app = typer.Typer(help="Inspect and override model quality tiers.", no_args_is_help=True)
+tier_app = typer.Typer(
+    help="Inspect and override model quality tiers and prices.",
+    invoke_without_command=True,
+    no_args_is_help=False,
+)
 app.add_typer(tier_app, name="tier")
 routing_app = typer.Typer(help="Routing preferences: provider priority and fallback presets.")
 app.add_typer(routing_app, name="routing")
@@ -58,7 +80,20 @@ err_con = Console(stderr=True)
 
 def load_ctx() -> Context:
     ensure_home()
-    return Context()
+    try:
+        return Context()
+    except (ValueError, TypeError, OSError) as exc:
+        err_con.print(
+            f"[red]Configuration error:[/] {exc}\n"
+            "[dim]Check config.toml with `synckey config validate`.[/]"
+        )
+        raise typer.Exit(1)
+
+
+def _print_update_notice(*, allow_network: bool = True) -> None:
+    upd = check_for_update(allow_network=allow_network)
+    if upd:
+        console.print(format_update_markup(upd))
 
 
 def fmt_num(n: int | None) -> str:
@@ -70,12 +105,154 @@ def fmt_num(n: int | None) -> str:
     return str(n)
 
 
-def fmt_cost(usd: float | None) -> str:
+def fmt_cost(usd: float | None, *, default: str = "—") -> str:
     if usd is None:
-        return ""
+        return default
+    if usd == 0:
+        return "$0.00"
     if usd < 0.001:
         return f"${usd * 1000:.3f}m"  # milli-dollars
     return f"${usd:.4f}"
+
+
+def fmt_ago(ts: float | None) -> str:
+    if not ts:
+        return "never"
+    secs = max(0, int(time.time() - ts))
+    if secs < 5:
+        return "just now"
+    if secs < 60:
+        return f"{secs}s ago"
+    if secs < 3600:
+        return f"{secs // 60}m ago"
+    if secs < 86400:
+        return f"{secs // 3600}h ago"
+    return f"{secs // 86400}d ago"
+
+
+def mask_secret(secret: str) -> str:
+    """Mask the middle of a single key while keeping recognizable start and end."""
+    s = secret.strip()
+    if not s:
+        return ""
+    if len(s) <= 4:
+        return "•" * len(s)
+    if len(s) <= 10:
+        return f"{s[:2]}{'•' * (len(s) - 4)}{s[-2:]}"
+    head = s[:6] if len(s) >= 14 else s[:4]
+    tail = s[-4:]
+    mid = min(10, max(3, len(s) - len(head) - len(tail)))
+    return f"{head}{'•' * mid}{tail}"
+
+
+def mask_multi_input(raw: str) -> str:
+    """Mask each comma-separated segment in a live key input buffer."""
+    parts = raw.split(",")
+    out = []
+    for part in parts:
+        lead = len(part) - len(part.lstrip())
+        trail = len(part) - len(part.rstrip())
+        core = part.strip()
+        if not core:
+            out.append(part)
+        else:
+            out.append((" " * lead) + mask_secret(core) + (" " * trail))
+    return ",".join(out)
+
+
+def _prompt_masked_keys(prompt_text: str) -> str:
+    """Read a key (or comma-separated keys) while echoing start•••end live."""
+    if not sys.stdin.isatty():
+        return typer.prompt(prompt_text, hide_input=True)
+
+    prefix = f"{prompt_text}: "
+    if os.name == "nt":
+        import msvcrt
+
+        buf: list[str] = []
+        sys.stdout.write(prefix)
+        sys.stdout.flush()
+        while True:
+            ch = msvcrt.getwch()
+            if ch in ("\r", "\n"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                return "".join(buf)
+            if ch == "\x03":
+                sys.stdout.write("\n")
+                raise KeyboardInterrupt
+            if ch in ("\x08", "\x7f"):
+                if buf:
+                    buf.pop()
+            elif ch == "\x15":
+                buf.clear()
+            elif ch in ("\x00", "\xe0"):
+                msvcrt.getwch()
+                continue
+            elif ch >= " ":
+                buf.append(ch)
+            masked = mask_multi_input("".join(buf))
+            sys.stdout.write(f"\r{prefix}{masked}   ")
+            sys.stdout.write(f"\r{prefix}{masked}")
+            sys.stdout.flush()
+
+    import select
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    buf = []
+    sys.stdout.write(prefix)
+    sys.stdout.flush()
+    try:
+        tty.setraw(fd)
+        while True:
+            raw = os.read(fd, 4096)
+            if not raw:
+                break
+            # Drain any immediate paste chunks so bulk pastes render once.
+            while select.select([fd], [], [], 0.01)[0]:
+                more = os.read(fd, 4096)
+                if not more:
+                    break
+                raw += more
+            text = raw.decode("utf-8", errors="ignore")
+            done = False
+            i = 0
+            while i < len(text):
+                ch = text[i]
+                if ch in ("\r", "\n"):
+                    done = True
+                    break
+                if ch == "\x03":
+                    raise KeyboardInterrupt
+                if ch == "\x04" and not buf:
+                    raise EOFError
+                if ch in ("\x7f", "\x08"):
+                    if buf:
+                        buf.pop()
+                elif ch == "\x15":
+                    buf.clear()
+                elif ch == "\x1b":
+                    # Skip ANSI escape sequences (e.g. bracketed paste markers, arrows).
+                    j = i + 1
+                    while j < len(text) and text[j] not in "~ABCDEFGHJKSTfmin":
+                        j += 1
+                    i = j
+                elif ch >= " ":
+                    buf.append(ch)
+                i += 1
+            masked = mask_multi_input("".join(buf))
+            sys.stdout.write(f"\r\033[2K{prefix}{masked}")
+            sys.stdout.flush()
+            if done:
+                sys.stdout.write("\r\n")
+                sys.stdout.flush()
+                return "".join(buf)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return "".join(buf)
 
 
 def health_text(h: Health, remaining: float = 0) -> Text:
@@ -108,12 +285,14 @@ def providers():
 def _add_one_key(ctx, provider: str, secret: str, label: str | None, weight: int, rpm, tpm) -> int:
     existing = len(ctx.db.list_keys(provider=provider))
     lbl = label or f"{provider}-{existing + 1}"
-    key_id = ctx.db.add_key(provider, lbl, ctx.box.seal(secret), weight=weight, rpm_limit=rpm, tpm_limit=tpm)
-    masked = secret[-4:] if len(secret) >= 4 else "***"
+    masked = mask_secret(secret)
+    key_id = ctx.db.add_key(
+        provider, lbl, ctx.box.seal(secret), weight=weight, rpm_limit=rpm, tpm_limit=tpm, hint=masked
+    )
     limits = (f" RPM={rpm}" if rpm else "") + (f" TPM={fmt_num(int(tpm))}" if tpm else "")
     console.print(
         f"[green]Added[/] {ctx.providers[provider].name} key [cyan]#{key_id}[/] "
-        f"(label={lbl}, weight={weight}{limits}). Masked: ...{masked}"
+        f"(label={lbl}, weight={weight}{limits}). Key: [dim]{masked}[/]"
     )
     return key_id
 
@@ -159,9 +338,8 @@ def _collect_secrets(ctx, provider: str, key, file, from_env) -> list[str]:
             err_con.print(f"[red]No key in env vars:[/] {', '.join(prov.env) or '(none)'}")
             raise typer.Exit(1)
     else:
-        entered = typer.prompt(
-            f"{prov.name} API key (one key, comma-separated keys, or a file path)",
-            hide_input=True,
+        entered = _prompt_masked_keys(
+            f"{prov.name} API key (one key, comma-separated keys, or a file path)"
         ).strip()
         if entered and "," not in entered and _is_file_path(entered):
             secrets = _read_key_file(Path(entered))
@@ -311,13 +489,19 @@ def config_main(ctx_: typer.Context):
     ctx = load_ctx()
     s = ctx.settings
     p = ctx.prefs
+    linfo = log_storage_stats(home(), s)
     lines = [
         f"global default:   [cyan]{p.global_default() or '(none)'}[/]",
         f"gateway:          http://{s.host}:{s.port}",
+        f"strategy:         {s.strategy}",
         f"provider priority:{(' ' + ' > '.join(s.provider_priority)) if s.provider_priority else ' (none)'}",
         f"tier fallback:    {'on' if s.tier_fallback_enabled else 'off'}",
         f"cross-provider:   {'on' if s.cross_provider_fallback else 'off'}",
+        f"live prices:      {'on' if s.live_prices else 'off'} (price tiers: {'on' if s.price_tiers else 'off'})",
+        f"capacity wait:    {s.capacity_wait:g}s   history days: {s.history_days or 'unlimited'}",
         f"deferred queue:   {'on' if s.deferred_enabled else 'off'} (TTL {int(s.deferred_ttl)}s)",
+        f"logs:             {s.log_level} · {format_bytes(linfo.total_bytes)} / {linfo.max_total_mb:.1f} MB max "
+        f"({s.log_max_mb:g} MB x {s.log_backups + 1}) · auto-delete {s.log_retention_days}d · json={'on' if s.json_logs else 'off'}",
     ]
     console.print(Panel.fit("\n".join(lines), title="Settings", border_style="cyan"))
 
@@ -346,6 +530,26 @@ def config_main(ctx_: typer.Context):
         t.add_column("tier")
         for model, tier in sorted(tov.items()):
             t.add_row(model, str(tier))
+        console.print(t)
+
+    pov = {**s.price_overrides, **p.price_overrides()}
+    if pov:
+        t = Table(title="Price overrides ($/M tokens)")
+        t.add_column("model", style="cyan")
+        t.add_column("input", justify="right")
+        t.add_column("output", justify="right")
+        for model, pair in sorted(pov.items()):
+            if len(pair) == 2:
+                t.add_row(model, f"${float(pair[0]):g}", f"${float(pair[1]):g}")
+        console.print(t)
+
+    if s.budgets:
+        t = Table(title="Provider budgets (USD)")
+        t.add_column("provider", style="cyan")
+        t.add_column("daily", justify="right")
+        t.add_column("monthly", justify="right")
+        for prov, lim in sorted(s.budgets.items()):
+            t.add_row(prov, str(lim.get("daily", "—")), str(lim.get("monthly", "—")))
         console.print(t)
 
     if not pdefs and not aliases:
@@ -403,48 +607,234 @@ def config_unalias(name: str = typer.Argument(...)):
     ctx.close()
 
 
+def _render_tier_table(ctx, *, overrides_only: bool = False, filter_tier: str | None = None, missing_only: bool = False) -> None:
+    tier_ov = {**ctx.settings.tier_overrides, **ctx.prefs.tier_overrides()}
+    price_ov = {**ctx.settings.price_overrides, **ctx.prefs.price_overrides()}
+    models_map: dict[str, set[str]] = {m: set(ps) for m, ps in ctx.router.index.items()}
+    for m in set(tier_ov) | set(price_ov):
+        models_map.setdefault(m, set())
+
+    rows = []
+    for model, provs in sorted(models_map.items()):
+        t_val, t_src = model_tier_info(model)
+        t_name = TIER_NAMES.get(t_val or 0, "unknown")
+        p_val, p_src = model_price_info(model)
+        is_ov = (model.lower() in {k.lower() for k in tier_ov}) or (model.lower() in {k.lower() for k in price_ov})
+        if overrides_only and not is_ov:
+            continue
+        if filter_tier and t_name != filter_tier.lower():
+            continue
+        if missing_only and t_val is not None and p_val is not None:
+            continue
+        rows.append((model, ",".join(sorted(provs)) or "—", t_name, t_src, p_val, p_src))
+
+    if not rows:
+        if overrides_only:
+            console.print("[dim]No manual tier or price overrides yet.[/]")
+        elif missing_only:
+            console.print("[green]All indexed models have detected tiers and prices.[/]")
+        else:
+            console.print("[dim]No indexed models yet. Run `synckey models --refresh` after adding keys.[/]")
+        console.print("[dim]Set tier + price:  synckey tier set <model> <tier> --in 0.5 --out 1.5[/]")
+        console.print("[dim]Interactive mode:  synckey tier set[/]")
+        console.print("[dim]Price only:        synckey tier price <model> <in> <out>[/]")
+        return
+
+    table = Table(title=f"Model tiers & prices ({len(rows)})")
+    table.add_column("model", style="cyan")
+    table.add_column("provider", style="dim")
+    table.add_column("tier")
+    table.add_column("src", style="dim")
+    table.add_column("in $/M", justify="right")
+    table.add_column("out $/M", justify="right")
+    table.add_column("price src", style="dim")
+    tier_colors = {"frontier": "red", "high": "magenta", "mid": "yellow", "low": "dim", "unknown": "bold red"}
+    for model, prov, t_name, t_src, p_val, p_src in rows:
+        tc = tier_colors.get(t_name, "")
+        t_cell = f"[{tc}]{t_name}[/]" if tc else t_name
+        src_cell = f"[green]{t_src}[/]" if t_src == "manual" else t_src
+        psrc_cell = f"[green]{p_src}[/]" if p_src == "manual" else p_src
+        in_cell = f"${p_val[0]:g}" if p_val is not None else "—"
+        out_cell = f"${p_val[1]:g}" if p_val is not None else "—"
+        table.add_row(model, prov, t_cell, src_cell, in_cell, out_cell, psrc_cell)
+    console.print(table)
+    console.print("[dim]Tip: `synckey tier set` (interactive)  ·  `synckey tier set <model> <tier> --in <usd> --out <usd>`  ·  `synckey tier price <model> <in> <out>`[/]")
+
+
+@tier_app.callback()
+def tier_main(
+    ctx_: typer.Context,
+    overrides: bool = typer.Option(False, "--overrides", "-o", help="Show only manual overrides."),
+    tier: str = typer.Option(None, "--tier", "-t", help="Filter by tier: frontier|high|mid|low|unknown"),
+    missing: bool = typer.Option(False, "--missing", "-m", help="Show models missing a tier or price."),
+):
+    """Show all models with their tier, source (auto/manual), and $/M prices."""
+    if ctx_.invoked_subcommand is not None:
+        return
+    ctx = load_ctx()
+    _render_tier_table(ctx, overrides_only=overrides, filter_tier=tier, missing_only=missing)
+    ctx.close()
+
+
 @tier_app.command("set")
 def tier_set(
-    model: str = typer.Argument(..., help="Model id (or substring you call)."),
-    tier: str = typer.Argument(..., help="frontier | high | mid | low"),
+    model: str = typer.Argument(None, help="Model id (omit for interactive picker)."),
+    tier: str = typer.Argument(None, help="frontier | high | mid | low"),
+    price_in: float = typer.Option(None, "--in", help="Optional input price in USD per 1M tokens."),
+    price_out: float = typer.Option(None, "--out", help="Optional output price in USD per 1M tokens."),
 ):
-    """Override a model's quality tier (persists; overrides auto-detection)."""
+    """Set a model's quality tier (and optionally its $/M prices).
+
+    Run with no arguments for an interactive picker.
+    Examples:
+      synckey tier set
+      synckey tier set my-model frontier
+      synckey tier set my-model mid --in 0.2 --out 0.8
+    """
     ctx = load_ctx()
+    if model is None:
+        if not sys.stdin.isatty():
+            err_con.print("[red]Provide <model> and <tier> for non-interactive use.[/]")
+            ctx.close()
+            raise typer.Exit(1)
+        indexed = sorted(ctx.router.index.keys())
+        if indexed:
+            console.print("[bold]Available models:[/]")
+            for idx, m in enumerate(indexed, start=1):
+                t_val, _ = model_tier_info(m)
+                p_val, _ = model_price_info(m)
+                p_str = f"${p_val[0]:g}/${p_val[1]:g}" if p_val else "no price"
+                console.print(f"  [cyan]{idx:2d}[/] {m}  [dim]({TIER_NAMES.get(t_val or 0, 'unknown')}, {p_str})[/]")
+        choice = typer.prompt("Model number or model id").strip()
+        if choice.isdigit() and indexed and 1 <= int(choice) <= len(indexed):
+            model = indexed[int(choice) - 1]
+        else:
+            model = choice
+        if not model:
+            err_con.print("[red]No model selected.[/]")
+            ctx.close()
+            raise typer.Exit(1)
+
+    if tier is None:
+        if not sys.stdin.isatty():
+            err_con.print("[red]Provide a tier:[/] frontier | high | mid | low")
+            ctx.close()
+            raise typer.Exit(1)
+        console.print("[bold]Pick tier:[/]  [red]1[/] frontier   [magenta]2[/] high   [yellow]3[/] mid   [dim]4[/] low")
+        pick = typer.prompt("Tier (1-4 or name)").strip().lower()
+        tier = {"1": "frontier", "2": "high", "3": "mid", "4": "low"}.get(pick, pick)
+
     if tier.lower() not in TIER_BY_NAME:
         err_con.print(f"[red]Tier must be one of:[/] {', '.join(TIER_BY_NAME)}")
+        ctx.close()
         raise typer.Exit(1)
+
+    if (price_in is None) != (price_out is None):
+        err_con.print("[red]Pass both --in and --out together.[/]")
+        ctx.close()
+        raise typer.Exit(1)
+
+    if price_in is None and price_out is None and sys.stdin.isatty() and len(sys.argv) <= 3:
+        raw_price = typer.prompt(
+            "Optional price $/1M tokens as 'in,out' (e.g. 0.5,1.5 — Enter to skip)",
+            default="",
+            show_default=False,
+        ).strip()
+        if raw_price:
+            parts = [p.strip().lstrip("$") for p in raw_price.replace("/", ",").split(",") if p.strip()]
+            if len(parts) != 2:
+                err_con.print("[red]Expected two numbers like 0.5,1.5[/]")
+                ctx.close()
+                raise typer.Exit(1)
+            try:
+                price_in, price_out = float(parts[0]), float(parts[1])
+            except ValueError:
+                err_con.print("[red]Prices must be valid numbers.[/]")
+                ctx.close()
+                raise typer.Exit(1)
+
     ctx.prefs.set_tier_override(model, tier.lower())
-    console.print(f"[green]Tier[/] [cyan]{model}[/] -> [bold]{tier.lower()}[/]")
+    msg = f"[green]Tier[/] [cyan]{model}[/] -> [bold]{tier.lower()}[/]"
+    if price_in is not None and price_out is not None:
+        if price_in < 0 or price_out < 0:
+            err_con.print("[red]Prices must be >= 0.[/]")
+            ctx.close()
+            raise typer.Exit(1)
+        ctx.prefs.set_price_override(model, price_in, price_out)
+        msg += f"  [dim]price=${price_in:g}/${price_out:g} per 1M[/]"
+    console.print(msg)
+    ctx.close()
+
+
+@tier_app.command("price")
+def tier_price(
+    model: str = typer.Argument(..., help="Model id."),
+    price_in: float = typer.Argument(None, help="Input price in USD per 1M tokens."),
+    price_out: float = typer.Argument(None, help="Output price in USD per 1M tokens."),
+    unset: bool = typer.Option(False, "--unset", help="Remove manual price override for this model."),
+):
+    """Set or remove a model's $/1M token price override (persists; live-reloaded).
+
+    Examples:
+      synckey tier price my-model 0.5 1.5
+      synckey tier price my-model --unset
+    """
+    ctx = load_ctx()
+    if unset:
+        if ctx.prefs.remove_price_override(model):
+            console.print(f"[green]Removed price override[/] for [cyan]{model}[/].")
+        else:
+            err_con.print(f"[yellow]No price override for '{model}'.[/]")
+        ctx.close()
+        return
+    if price_in is None or price_out is None:
+        err_con.print("[red]Provide both input and output USD prices per 1M tokens (or use --unset).[/]")
+        ctx.close()
+        raise typer.Exit(1)
+    if price_in < 0 or price_out < 0:
+        err_con.print("[red]Prices must be >= 0.[/]")
+        ctx.close()
+        raise typer.Exit(1)
+    ctx.prefs.set_price_override(model, price_in, price_out)
+    console.print(f"[green]Price[/] [cyan]{model}[/] -> [bold]${price_in:g}[/] in / [bold]${price_out:g}[/] out per 1M")
     ctx.close()
 
 
 @tier_app.command("unset")
-def tier_unset(model: str = typer.Argument(...)):
+def tier_unset(
+    model: str = typer.Argument(None, help="Model id (or use --all)."),
+    all_overrides: bool = typer.Option(False, "--all", help="Clear all manual DB tier overrides."),
+    include_price: bool = typer.Option(False, "--price", help="Also remove manual price override."),
+):
     """Remove a manual tier override (revert to auto-detection)."""
     ctx = load_ctx()
-    if ctx.prefs.remove_tier_override(model):
-        console.print(f"[green]Reverted[/] {model} to auto-detected tier.")
+    if all_overrides:
+        n = ctx.prefs.clear_tier_overrides()
+        console.print(f"[green]Cleared[/] {n} tier override(s).")
+        ctx.close()
+        return
+    if not model:
+        err_con.print("[red]Provide a model id or --all.[/]")
+        ctx.close()
+        raise typer.Exit(1)
+    removed = ctx.prefs.remove_tier_override(model)
+    removed_price = ctx.prefs.remove_price_override(model) if include_price else False
+    if removed or removed_price:
+        console.print(f"[green]Reverted[/] {model} to auto-detected settings.")
     else:
         err_con.print(f"[yellow]No override for '{model}'.[/]")
     ctx.close()
 
 
 @tier_app.command("list")
-def tier_list():
-    """Show manual tier overrides."""
+def tier_list(
+    overrides: bool = typer.Option(False, "--overrides", "-o", help="Show only manual overrides."),
+    tier: str = typer.Option(None, "--tier", "-t", help="Filter by tier: frontier|high|mid|low|unknown"),
+    missing: bool = typer.Option(False, "--missing", "-m", help="Show models missing a tier or price."),
+):
+    """Show models with their tiers and $/M token prices."""
     ctx = load_ctx()
-    overrides = {**ctx.settings.tier_overrides, **ctx.prefs.tier_overrides()}
-    if not overrides:
-        console.print("[dim]No tier overrides. All tiers are auto-detected.[/]")
-        console.print("[dim]Set one: `synckey tier set my-model frontier`[/]")
-        ctx.close()
-        return
-    t = Table(title="Tier overrides")
-    t.add_column("model", style="cyan")
-    t.add_column("tier")
-    for model, tier in sorted(overrides.items()):
-        t.add_row(model, str(tier))
-    console.print(t)
+    _render_tier_table(ctx, overrides_only=overrides, filter_tier=tier, missing_only=missing)
     ctx.close()
 
 
@@ -460,6 +850,9 @@ app.add_typer(keys_app, name="keys")
 def keys_main(
     ctx_: typer.Context,
     provider: str = typer.Option(None, "--provider", "-p", help="Only show keys for this provider."),
+    detail: int = typer.Option(None, "--detail", "-d", help="Show full analytics & per-model breakdown for a key id."),
+    hours: float = typer.Option(None, "--hours", help="Restrict analytics to the last N hours."),
+    full: bool = typer.Option(False, "--full", "-a", help="Show extra columns (label, masked key, limits, last used)."),
     rm: int = typer.Option(None, "--rm", help="Remove a key by its id."),
     enable: int = typer.Option(None, "--enable", help="Re-enable a dead or disabled key."),
     disable: int = typer.Option(None, "--disable", help="Disable a key without deleting it."),
@@ -468,10 +861,12 @@ def keys_main(
     tpm: float = typer.Option(None, "--tpm", help="Tokens-per-minute cap (use with --limits; 0 clears)."),
     weight: int = typer.Option(None, "--weight", help="Routing weight (use with --limits)."),
 ):
-    """List all stored keys, or manage them with flags.
+    """List stored keys with full analytics, or manage them with flags.
 
     Examples:
-      synckey keys              list all keys
+      synckey keys              list all keys + analytics
+      synckey keys --detail 1   detailed analytics & per-model breakdown for key #1
+      synckey keys --hours 24   analytics for the last 24 hours
       synckey keys --rm 3       remove key #3
       synckey keys --enable 3   re-enable key #3
       synckey keys --disable 3  disable key #3
@@ -484,33 +879,41 @@ def keys_main(
     if rm is not None:
         if ctx.db.remove_key(rm):
             console.print(f"[green]Removed[/] key #{rm}.")
-        else:
-            err_con.print(f"[red]No key #{rm}.[/]")
+            ctx.close()
+            return
+        err_con.print(f"[red]No key #{rm}.[/]")
         ctx.close()
-        return
+        raise typer.Exit(1)
 
     if enable is not None:
-        ctx.db.set_key_enabled(enable, True)
-        ctx.states.set_live(enable)
-        console.print(f"[green]Enabled[/] key #{enable}.")
+        if ctx.db.set_key_enabled(enable, True):
+            ctx.states.set_live(enable)
+            console.print(f"[green]Enabled[/] key #{enable}.")
+            ctx.close()
+            return
+        err_con.print(f"[red]No key #{enable}.[/]")
         ctx.close()
-        return
+        raise typer.Exit(1)
 
     if disable is not None:
-        ctx.db.set_key_enabled(disable, False)
-        console.print(f"[yellow]Disabled[/] key #{disable}.")
+        if ctx.db.set_key_enabled(disable, False):
+            console.print(f"[yellow]Disabled[/] key #{disable}.")
+            ctx.close()
+            return
+        err_con.print(f"[red]No key #{disable}.[/]")
         ctx.close()
-        return
+        raise typer.Exit(1)
 
     if limits is not None or rpm is not None or tpm is not None or weight is not None:
         if limits is None:
             err_con.print("[red]--rpm/--tpm/--weight need --limits <id>.[/]")
+            ctx.close()
             raise typer.Exit(1)
         recs = [k for k in ctx.db.list_keys() if k.id == limits]
         if not recs:
             err_con.print(f"[red]No key #{limits}.[/]")
             ctx.close()
-            return
+            raise typer.Exit(1)
         rec = recs[0]
         ctx.db.set_key_limits(
             limits,
@@ -520,9 +923,68 @@ def keys_main(
         if weight is not None:
             if weight < 1:
                 err_con.print("[red]Weight must be >= 1.[/]")
+                ctx.close()
                 raise typer.Exit(1)
             ctx.db.set_key_weight(limits, weight)
         console.print(f"[green]Updated[/] key #{limits}.")
+        ctx.close()
+        return
+
+    since = time.time() - hours * 3600 if hours else None
+    window = f"last {hours:g}h" if hours else "all time"
+    states = ctx.states.all()
+    stats = ctx.db.key_stats(since)
+
+    if detail is not None:
+        recs = [k for k in ctx.db.list_keys() if k.id == detail]
+        if not recs:
+            err_con.print(f"[red]No key #{detail}.[/]")
+            ctx.close()
+            raise typer.Exit(1)
+        k = recs[0]
+        from .state import KeyState
+        ks = states.get(k.id, KeyState())
+        ht = Text("DISABLED", style="dim") if not k.enabled else health_text(ks.health, ks.cooldown_remaining())
+        s = stats.get(k.id, {})
+        lim = []
+        if k.rpm_limit:
+            lim.append(f"{k.rpm_limit:g} rpm")
+        if k.tpm_limit:
+            lim.append(f"{fmt_num(int(k.tpm_limit))} tpm")
+        lim.append(f"weight={k.weight}")
+        lines = [
+            f"provider:    [cyan]{k.provider}[/]   label: {k.label}   key: [dim]{k.hint or '—'}[/]",
+            f"status:      {ht.markup}   limits: {', '.join(lim)}",
+            f"requests:    [bold]{s.get('requests', 0)}[/]  ([green]{s.get('ok', 0)} ok[/], [red]{s.get('errors', 0)} err[/], {s.get('error_rate', 0.0):.1%})",
+            f"rate limits: [yellow]{s.get('rate_limits', 0)}[/] (429)   auth errors: [red]{s.get('auth_errors', 0)}[/] (401/403)",
+            f"tokens:      [cyan]{fmt_num(s.get('tokens', 0))}[/] ({fmt_num(s.get('prompt_tokens', 0))} prompt + {fmt_num(s.get('completion_tokens', 0))} completion)",
+            f"avg latency: {s.get('avg_latency', 0.0):.0f} ms   audio: {s.get('audio_seconds', 0.0):.2f}s   cost: [green]{fmt_cost(s.get('cost', 0.0), default='$0.00')}[/]",
+            f"last used:   {fmt_ago(s.get('last_used'))}   added: {fmt_ago(k.created_at)}",
+        ]
+        if ks.dead_reason:
+            lines.append(f"dead reason: [red]{ks.dead_reason}[/]")
+        if s.get("last_error"):
+            lines.append(f"last error:  [red]{s['last_error']}[/]")
+        console.print(Panel.fit("\n".join(lines), title=f"Key #{k.id} analytics ({window})", border_style="cyan"))
+
+        mrows = ctx.db.key_model_stats(k.id, since)
+        if mrows:
+            mt = Table(title="By model")
+            for col in ("model", "tier", "reqs", "errs", "429", "tokens", "avg ms", "cost", "last used"):
+                mt.add_column(col)
+            for mr in mrows:
+                mt.add_row(
+                    mr["model"],
+                    TIER_NAMES.get(mr["tier"] or 0, "—"),
+                    str(mr["requests"]),
+                    str(mr["errors"] or 0),
+                    str(mr["rate_limits"] or 0),
+                    fmt_num(mr["tokens"]),
+                    f"{mr['avg_latency']:.0f}" if mr["avg_latency"] else "—",
+                    fmt_cost(mr["cost"]),
+                    fmt_ago(mr["last_used"]),
+                )
+            console.print(mt)
         ctx.close()
         return
 
@@ -532,23 +994,32 @@ def keys_main(
         ctx.close()
         return
 
-    states = ctx.states.all()
-    stats = ctx.db.key_stats()
-
-    table = Table(title="Keys  (remove: synckey keys --rm <id>)")
+    wide = full or console.width >= 115
+    table = Table(title=f"Keys analytics ({window})  ·  details: synckey keys --detail <id>")
     table.add_column("id", style="cyan", no_wrap=True)
-    table.add_column("provider")
-    table.add_column("health")
-    table.add_column("limits")
-    table.add_column("requests", justify="right")
-    table.add_column("errors", justify="right")
-    table.add_column("cost", justify="right")
+    table.add_column("provider", no_wrap=True)
+    if wide:
+        table.add_column("label", style="dim", no_wrap=True)
+        table.add_column("key", style="dim", no_wrap=True)
+    table.add_column("health", no_wrap=True)
+    if wide:
+        table.add_column("limits", no_wrap=True)
+    table.add_column("reqs", justify="right", no_wrap=True)
+    table.add_column("err%", justify="right", no_wrap=True)
+    table.add_column("429", justify="right", no_wrap=True)
+    table.add_column("tokens", justify="right", no_wrap=True)
+    table.add_column("ms", justify="right", no_wrap=True)
+    table.add_column("cost", justify="right", no_wrap=True)
+    if wide:
+        table.add_column("last used", justify="right", no_wrap=True)
 
     for k in keys:
-        st = states.get(k.id)
         from .state import KeyState
-        ks = st if st else KeyState()
-        ht = health_text(ks.health, ks.cooldown_remaining())
+        if not k.enabled:
+            ht = Text("DISABLED", style="dim")
+        else:
+            ks = states.get(k.id, KeyState())
+            ht = health_text(ks.health, ks.cooldown_remaining())
         s = stats.get(k.id, {})
         lim = []
         if k.rpm_limit:
@@ -557,15 +1028,26 @@ def keys_main(
             lim.append(f"{fmt_num(int(k.tpm_limit))}tpm")
         if k.weight != 1:
             lim.append(f"w{k.weight}")
-        table.add_row(
-            str(k.id),
-            k.provider,
-            ht,
-            " ".join(lim),
-            str(s.get("requests", 0)),
-            str(s.get("errors", 0)),
-            fmt_cost(s.get("cost")),
-        )
+        reqs = s.get("requests", 0)
+        err_pct = f"{s.get('error_rate', 0.0):.0%}" if reqs else "—"
+        avg_ms = f"{s['avg_latency']:.0f}" if s.get("avg_latency") else "—"
+        row = [str(k.id), k.provider]
+        if wide:
+            row.extend([k.label, k.hint or "—"])
+        row.append(ht)
+        if wide:
+            row.append(" ".join(lim) or "—")
+        row.extend([
+            str(reqs),
+            err_pct,
+            str(s.get("rate_limits", 0)),
+            fmt_num(s.get("tokens", 0)),
+            avg_ms,
+            fmt_cost(s.get("cost"), default="—"),
+        ])
+        if wide:
+            row.append(fmt_ago(s.get("last_used")))
+        table.add_row(*row)
 
     console.print(table)
     ctx.close()
@@ -608,15 +1090,27 @@ def keys_add(
 
 
 @app.command()
-def setup(force: bool = typer.Option(False, "--force", help="Regenerate the unified API key.")):
+def setup(
+    force: bool = typer.Option(False, "--force", help="Regenerate the unified API key."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt when regenerating the key."),
+):
     """Add or update provider API keys (interactive guided setup)."""
     ensure_home()
     ctx = Context()
 
     # 1. Unified key
     if force:
+        if ctx.unified_key_hash() and not yes and sys.stdin.isatty():
+            if not typer.confirm(
+                "Regenerate your unified API key? Your old key will stop working immediately.",
+                default=False,
+            ):
+                console.print("[dim]Aborted — existing unified key kept.[/]")
+                ctx.close()
+                return
         unified = generate_unified_key()
         ctx.db.set_meta("unified_key_hash", sha256(unified))
+        ctx.db.set_meta("unified_key_hint", mask_secret(unified))
         ctx.db.set_meta("created_at", str(time.time()))
         _ = ctx.box
         console.print(
@@ -629,6 +1123,7 @@ def setup(force: bool = typer.Option(False, "--force", help="Regenerate the unif
     elif not ctx.unified_key_hash():
         unified = generate_unified_key()
         ctx.db.set_meta("unified_key_hash", sha256(unified))
+        ctx.db.set_meta("unified_key_hint", mask_secret(unified))
         ctx.db.set_meta("created_at", str(time.time()))
         _ = ctx.box
         console.print(
@@ -639,7 +1134,9 @@ def setup(force: bool = typer.Option(False, "--force", help="Regenerate the unif
             )
         )
     else:
-        console.print("[dim]Already initialized — keeping your existing unified key.[/]")
+        hint = ctx.db.get_meta("unified_key_hint")
+        suffix = f" ({hint})" if hint else ""
+        console.print(f"[dim]Already initialized — keeping your existing unified key{suffix}.[/]")
 
     # 2. Add providers
     console.print("\n[bold]Add provider keys.[/]")
@@ -671,7 +1168,7 @@ def setup(force: bool = typer.Option(False, "--force", help="Regenerate the unif
         _post_add_flow(ctx, provider, None, None)
         added_any = True
         console.print()
-    if not ctx.prefs.global_default():
+    if not ctx.prefs.global_default() and sys.stdin.isatty():
         pick = typer.prompt(
             "Global default model (model id like 'gpt-4o', or a tier: frontier/high/mid/low, or an alias)",
             default="", show_default=False,
@@ -914,21 +1411,31 @@ def serve(
         ctx.close()
         raise typer.Exit(1)
 
-    live, _, dead = ctx.states.counts(k.id for k in ctx.db.list_keys())
+    all_keys = ctx.db.list_keys()
+    enabled_keys = [k for k in all_keys if k.enabled]
+    disabled_count = len(all_keys) - len(enabled_keys)
+    live, cooling, dead = ctx.states.counts(k.id for k in enabled_keys)
+    linfo = log_storage_stats(home(), ctx.settings)
+    upd = check_for_update(allow_network=True)
+    upd_line = f"\n\n{format_update_markup(upd)}" if upd else ""
 
     console.print(
         Panel.fit(
-            f"[bold green]synckey gateway[/]\n\n"
+            f"[bold green]synckey gateway {__version__}[/]\n\n"
             f"OpenAI base_url:  [cyan]http://{bind_host}:{bind_port}/v1[/]\n"
             f"providers:        {', '.join(ctx.db.providers_with_keys()) or '(none)'}\n"
             f"models indexed:   {len(ctx.router.index)}\n"
-            f"keys live/dead:   {live}/{dead}\n"
+            f"keys:             [green]{live} live[/]  [yellow]{cooling} cooling[/]  [red]{dead} dead[/]"
+            + (f"  [dim]{disabled_count} disabled[/]" if disabled_count else "")
+            + "\n"
             f"default model:    {ctx.prefs.global_default() or '(none clients must send model)'}\n"
             f"max_retries:      {ctx.settings.max_retries}\n"
             f"tier fallback:    {'on' if ctx.settings.tier_fallback_enabled else 'off'}\n"
             f"deferred queue:   {'on' if ctx.settings.deferred_enabled else 'off'}"
             f" (opt-in 202 + poll when busy; TTL {int(ctx.settings.deferred_ttl)}s)\n"
-            f"quality floor:    per-request via X-Quality-Floor header",
+            f"logs:             {ctx.settings.log_level} · max {linfo.max_total_mb:.1f} MB · auto-delete {ctx.settings.log_retention_days}d (`synckey logs`)\n"
+            f"quality floor:    per-request via X-Quality-Floor header"
+            f"{upd_line}",
             border_style="green",
         )
     )
@@ -936,14 +1443,30 @@ def serve(
 
     if background:
         ensure_home()
-        code = (
-            "from synckey.server import create_app;"
-            "import uvicorn;"
-            f"uvicorn.run('synckey.server:create_worker_app', factory=True, host={bind_host!r}, "
-            f"port={bind_port}, workers={workers}, log_level='warning', access_log=False)"
-        )
+        if workers > 1:
+            code = (
+                "import uvicorn;"
+                f"uvicorn.run('synckey.server:create_worker_app', factory=True, host={bind_host!r}, "
+                f"port={bind_port}, workers={workers}, log_level='warning', access_log=False)"
+            )
+        else:
+            code = (
+                "import uvicorn;"
+                "from synckey.server import create_app;"
+                f"uvicorn.run(create_app(), host={bind_host!r}, "
+                f"port={bind_port}, log_level='warning', access_log=False)"
+            )
         log = open(_log_file(), "ab")
-        kwargs = {"cwd": os.getcwd(), "stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT}
+        proc_env = os.environ.copy()
+        proc_env["SYNCKEY_BIND_HOST"] = bind_host
+        proc_env["SYNCKEY_BIND_PORT"] = str(bind_port)
+        kwargs = {
+            "cwd": os.getcwd(),
+            "env": proc_env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": log,
+            "stderr": subprocess.STDOUT,
+        }
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
         else:
@@ -969,7 +1492,7 @@ def serve(
         _pid_file().write_text(str(proc.pid))
         console.print(
             f"\n[green]Gateway running in background[/] (pid {proc.pid}).\n"
-            f"Logs: [cyan]{_log_file()}[/]\n"
+            f"Logs: [cyan]synckey logs -f[/]  ([dim]{_log_file()}[/])\n"
             f"Stop: [bold]synckey stop[/]"
         )
         return
@@ -977,6 +1500,9 @@ def serve(
     import uvicorn
     from .server import create_app
 
+    os.environ["SYNCKEY_LOG_STDOUT"] = "1"
+    os.environ["SYNCKEY_BIND_HOST"] = bind_host
+    os.environ["SYNCKEY_BIND_PORT"] = str(bind_port)
     try:
         uvicorn.run(
             "synckey.server:create_worker_app" if workers > 1 else create_app(),
@@ -989,6 +1515,95 @@ def serve(
         )
     except KeyboardInterrupt:
         pass
+
+
+@app.command()
+def logs(
+    lines: int = typer.Option(50, "--lines", "-n", min=1, help="Number of recent lines to show."),
+    follow: bool = typer.Option(False, "--follow", "-f", help="Stream new log lines live."),
+    errors: bool = typer.Option(False, "--errors", "-e", help="Show only warnings and errors."),
+    prune: bool = typer.Option(False, "--prune", help="Run log retention cleanup now."),
+):
+    """View gateway logs, disk usage, and retention settings."""
+    ctx = load_ctx()
+    h = home()
+    s = ctx.settings
+    if prune:
+        removed = prune_old_logs(h, s.log_retention_days)
+        console.print(f"[green]Pruned logs[/] (removed {removed} expired rotated file(s)).")
+
+    info = log_storage_stats(h, s)
+    oldest_str = fmt_ago(info.oldest_ts) if info.oldest_ts else "—"
+    ret_str = f"{info.retention_days} days" if info.retention_days > 0 else "unlimited"
+    console.print(
+        Panel.fit(
+            f"file:      [cyan]{info.path}[/] ({len(info.files)} file(s))\n"
+            f"storage:   [bold]{format_bytes(info.total_bytes)}[/] / {info.max_total_mb:.1f} MB cap "
+            f"({info.max_mb:g} MB x {info.backups + 1} files)   level: [cyan]{info.level}[/]\n"
+            f"retention: auto-delete after [bold]{ret_str}[/]   oldest entry: {oldest_str}\n"
+            f"[dim]Expand in {h / 'config.toml'} under [gateway]:  "
+            f"log_max_mb = 20, log_backups = 5, log_retention_days = 90[/]",
+            title="Gateway log storage",
+            border_style="cyan",
+        )
+    )
+
+    recent = read_log_lines(h, limit=lines, errors_only=errors)
+    if not recent and not follow:
+        console.print("[dim]No log entries yet. Start `synckey serve` and send requests.[/]")
+        ctx.close()
+        return
+
+    for line in recent:
+        style = "red" if " E " in line[:26] or " C " in line[:26] else ("yellow" if " W " in line[:26] else "")
+        console.print(f"[{style}]{line}[/]" if style else line)
+
+    if follow:
+        target = info.path
+        console.print("[dim]--- following (Ctrl+C to stop) ---[/]")
+        try:
+            pos = target.stat().st_size if target.is_file() else 0
+            while True:
+                if target.is_file():
+                    size = target.stat().st_size
+                    if size < pos:
+                        pos = 0
+                    if size > pos:
+                        with target.open("r", encoding="utf-8", errors="replace") as fh:
+                            fh.seek(pos)
+                            for line in fh:
+                                line = line.rstrip("\n")
+                                if not line:
+                                    continue
+                                if errors and not (" W " in line[:26] or " E " in line[:26] or " C " in line[:26]):
+                                    continue
+                                style = "red" if " E " in line[:26] or " C " in line[:26] else (
+                                    "yellow" if " W " in line[:26] else ""
+                                )
+                                console.print(f"[{style}]{line}[/]" if style else line)
+                            pos = fh.tell()
+                time.sleep(0.4)
+        except KeyboardInterrupt:
+            pass
+    ctx.close()
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            text = stat_path.read_text(encoding="utf-8", errors="ignore")
+            # Field 3 (after closing ')' of comm) is process state; 'Z' = zombie.
+            rparen = text.rfind(")")
+            if rparen != -1 and text[rparen + 2:rparen + 3] == "Z":
+                return False
+        except OSError:
+            pass
+    return True
 
 
 @app.command()
@@ -1015,8 +1630,17 @@ def stop():
         pid_file.unlink(missing_ok=True)
         err_con.print(f"[yellow]Process {pid} was not running; removed stale PID file.[/]")
         raise typer.Exit(1)
-    pid_file.unlink(missing_ok=True)
-    console.print(f"[green]Stopped[/] gateway (pid {pid}).")
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            pid_file.unlink(missing_ok=True)
+            console.print(f"[green]Stopped[/] gateway (pid {pid}).")
+            return
+        time.sleep(0.1)
+
+    err_con.print(f"[yellow]Sent SIGTERM to pid {pid}, but it is still shutting down. PID file retained.[/]")
+    raise typer.Exit(1)
 
 
 @app.command()
@@ -1060,15 +1684,15 @@ def usage(
 
     if recent:
         table = Table(title="Recent requests")
-        for col in ("when", "provider", "model", "tier", "tokens", "audio s", "cost", "status", "ms"):
+        for col in ("when", "key", "provider", "model", "tier", "tokens", "audio s", "cost", "status", "ms"):
             table.add_column(col)
         for r in ctx.db.recent_usage(25):
-            ago = int(time.time() - r["ts"])
             status = r["status_code"] or 0
             color = "green" if status == 200 else "red"
             tier_name = TIER_NAMES.get(r["tier"] or 0, "")
+            kid = f"#{r['key_id']}" if r["key_id"] is not None else "—"
             table.add_row(
-                f"{ago}s ago", r["provider"], r["model"], tier_name,
+                fmt_ago(r["ts"]), kid, r["provider"], r["model"], tier_name,
                 fmt_num(r["total_tokens"]),
                 f"{r['audio_seconds']:.2f}" if r["audio_seconds"] is not None else "",
                 fmt_cost(r["cost_usd"]),
@@ -1084,7 +1708,7 @@ def usage(
             f"tokens:    [bold cyan]{fmt_num(totals['total_tokens'])}[/] total "
             f"({fmt_num(totals['prompt_tokens'])} prompt + {fmt_num(totals['completion_tokens'])} completion)\n"
             f"audio:     [bold cyan]{totals['audio_seconds'] or 0.0:.2f}[/] seconds\n"
-            f"cost:      [bold green]{fmt_cost(totals['cost_usd'])}[/]",
+            f"cost:      [bold green]{fmt_cost(totals['cost_usd'] or 0.0, default='$0.00')}[/]",
             title=f"Usage{' (last {}h)'.format(hours) if hours else ' (all time)'}",
             border_style="cyan",
         )
@@ -1208,23 +1832,33 @@ def status():
     ctx = load_ctx()
     initialized = bool(ctx.unified_key_hash())
     keys = ctx.db.list_keys()
+    enabled_keys = [k for k in keys if k.enabled]
+    n_disabled = len(keys) - len(enabled_keys)
     configured = ctx.db.providers_with_keys()
     totals = ctx.db.usage_totals()
+    linfo = log_storage_stats(home(), ctx.settings)
+    key_hint = ctx.db.get_meta("unified_key_hint")
 
-    n_live, n_cool, n_dead = ctx.states.counts(k.id for k in keys)
+    n_live, n_cool, n_dead = ctx.states.counts(k.id for k in enabled_keys)
+    init_str = "[green]yes[/]" + (f" [dim]({key_hint})[/]" if key_hint else "") if initialized else "[red]no, run synckey setup[/]"
+    disabled_str = f"  [dim]{n_disabled} disabled[/]" if n_disabled else ""
+    upd = check_for_update(allow_network=True)
+    upd_line = f"\n{format_update_markup(upd)}" if upd else ""
 
     console.print(
         Panel.fit(
             f"home:         [cyan]{home()}[/]\n"
-            f"initialized:  {'[green]yes[/]' if initialized else '[red]no, run synckey setup[/]'}\n"
+            f"initialized:  {init_str}\n"
             f"providers:    {len(configured)} ({', '.join(configured) or 'none'})\n"
-            f"keys:         {len(keys)} stored  [green]{n_live} live[/]  [yellow]{n_cool} cooling[/]  [red]{n_dead} dead[/]\n"
+            f"keys:         {len(keys)} stored  [green]{n_live} live[/]  [yellow]{n_cool} cooling[/]  [red]{n_dead} dead[/]{disabled_str}\n"
             f"models known: {len(ctx.router.index)}\n"
             f"default model:{(' ' + ctx.prefs.global_default()) if ctx.prefs.global_default() else ' (none)'}\n"
             f"lifetime:     {totals['requests'] or 0} requests, "
-            f"{fmt_num(totals['total_tokens'])} tokens, {fmt_cost(totals['cost_usd'])}\n"
+            f"{fmt_num(totals['total_tokens'])} tokens, {fmt_cost(totals['cost_usd'] or 0.0, default='$0.00')}\n"
+            f"logs:         {format_bytes(linfo.total_bytes)} / {linfo.max_total_mb:.1f} MB cap · auto-delete {linfo.retention_days}d\n"
             f"gateway:      http://{ctx.settings.host}:{ctx.settings.port}/v1\n"
-            f"quality floor: auto (inferred from model tier) + X-Quality-Floor header",
+            f"quality floor: auto (inferred from model tier) + X-Quality-Floor header"
+            f"{upd_line}",
             title=f"synckey {__version__}",
             border_style="magenta",
         )
@@ -1320,11 +1954,13 @@ async def _call_model(ctx, provider, model, k, secret):
     chain_parts = [f"{provider}/key#{k.id}"]
     try:
         url = prov.base_url.rstrip("/") + "/chat/completions"
+        prov.sanitize_messages(body)
         t0 = time.time()
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
                 url,
                 headers={**prov.auth_headers(secret), "Content-Type": "application/json"},
+                params=prov.auth_params(secret),
                 json=body,
             )
         latency = int((time.time() - t0) * 1000)
@@ -1396,36 +2032,49 @@ def _run_test_calls(ctx, provider, model, calls):
 @app.command()
 def dash(
     interval: float = typer.Option(2.0, "--interval", "-i", min=0.2),
-    url: str = typer.Option(None, "--url", help="Gateway origin, e.g. http://localhost:8787"),
+    url: str = typer.Option(None, "--url", help="Remote gateway origin, e.g. http://host:8787 (omit for local mode with no API key prompt)."),
 ):
-    """Live dashboard. Set SYNCKEY_API_KEY or enter the unified key when prompted."""
+    """Live dashboard. Reads local DB directly with zero API key prompt.
+
+    Pass --url for a remote gateway (uses SYNCKEY_API_KEY).
+    Keys: [1] overview  [2] keys  [3] events  [4] routes  [5] queue  [6] providers  [7] logs  [p] pause  [r] refresh  [q] quit.
+    """
     import httpx
-    from .config import Settings
     from .dashboard import run
+
+    if not url:
+        ensure_home()
+        run(None, interval, local=True)
+        return
 
     key = os.getenv("SYNCKEY_API_KEY")
     if not key:
         if not sys.stdin.isatty():
-            raise typer.BadParameter("Set SYNCKEY_API_KEY for non-interactive use.")
-        key = typer.prompt("Unified API key", hide_input=True)
-    if not url:
-        settings = Settings.load()
-        host = settings.host
-        if host in ("", "0.0.0.0", "::"):
-            host = "127.0.0.1"
-        url = f"http://{host}:{settings.port}"
+            raise typer.BadParameter("Set SYNCKEY_API_KEY when using --url non-interactively.")
+        key = _prompt_masked_keys("Remote unified API key")
     with httpx.Client(base_url=url, headers={"Authorization": f"Bearer {key}"},
                       timeout=2, trust_env=False) as client:
-        run(client, interval)
+        run(client, interval, local=False)
 
 
 @app.command()
-def renew():
+def renew(
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+):
     """Regenerate your unified API key (old key becomes invalid)."""
     ensure_home()
     ctx = Context()
+    if ctx.unified_key_hash() and not yes and sys.stdin.isatty():
+        if not typer.confirm(
+            "Regenerate your unified API key? Your old key will stop working immediately.",
+            default=False,
+        ):
+            console.print("[dim]Aborted — existing unified key kept.[/]")
+            ctx.close()
+            return
     unified = generate_unified_key()
     ctx.db.set_meta("unified_key_hash", sha256(unified))
+    ctx.db.set_meta("unified_key_hint", mask_secret(unified))
     ctx.db.set_meta("created_at", str(time.time()))
     _ = ctx.box
     console.print(
@@ -1441,8 +2090,9 @@ def renew():
 
 @app.command()
 def version():
-    """Print the synckey version."""
+    """Print the synckey version and check for updates."""
     console.print(f"synckey {__version__}")
+    _print_update_notice(allow_network=True)
 
 
 if __name__ == "__main__":

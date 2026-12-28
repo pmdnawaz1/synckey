@@ -51,10 +51,11 @@ class Context:
         self.box = SecretBox(secret_key_path())
         self.db = Database(db_path())
         self.prefs = Prefs(self.db)
-        # Tier overrides come from two places: config.toml (static, versioned) and
-        # the DB (set via `synckey tier set`). DB wins on conflict.
+        # Tier and price overrides come from two places: config.toml (static,
+        # versioned) and the DB (set via `synckey tier set`). DB wins on conflict.
         merged_tiers = {**self.settings.tier_overrides, **self.prefs.tier_overrides()}
-        load_overrides(merged_tiers, self.settings.price_overrides)
+        merged_prices = {**self.settings.price_overrides, **self.prefs.price_overrides()}
+        load_overrides(merged_tiers, merged_prices)
         catalog = self.db.get_json("catalog", {}) if self.settings.live_prices else {}
         load_catalog(catalog.get("prices", {}), self.settings.price_tiers)
         self.states = StateStore(self.db.path)

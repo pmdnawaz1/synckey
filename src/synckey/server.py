@@ -23,6 +23,7 @@ from copy import deepcopy
 import json
 import logging
 import math
+import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -37,8 +38,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __version__
 from .audio import transcriptions
+from .config import home
 from .context import Context
 from .db import Database
+from .logs import configure_logging
 from . import operations as ops
 from .history import dashboard_rows, maintain_history, read_history
 from .deferred import estimate_eta, new_request_id
@@ -198,6 +201,21 @@ def cooling_error(retry_after: int) -> JSONResponse:
 async def lifespan(app: FastAPI):
     ctx: Context = app.state.ctx
     s = ctx.settings
+    gw_log = configure_logging(
+        s,
+        home(),
+        to_stdout=os.environ.get("SYNCKEY_LOG_STDOUT", "").strip() == "1",
+    )
+    gw_log.info(
+        "gateway starting v%s host=%s port=%s keys=%d log_retention=%dd log_max=%gMBx%d",
+        __version__,
+        os.environ.get("SYNCKEY_BIND_HOST", s.host),
+        os.environ.get("SYNCKEY_BIND_PORT", str(s.port)),
+        len(ctx.db.list_keys(enabled_only=True)),
+        s.log_retention_days,
+        s.log_max_mb,
+        s.log_backups + 1,
+    )
     app.state.client = httpx.AsyncClient(
         timeout=s.request_timeout,
         limits=httpx.Limits(
@@ -231,6 +249,7 @@ async def lifespan(app: FastAPI):
                 pass
         await app.state.client.aclose()
         app.state.writer.stop()
+        gw_log.info("gateway stopped")
         if app.state.owns_ctx:
             ctx.close()
 
@@ -287,20 +306,30 @@ def create_app(ctx: Context | None = None) -> FastAPI:
             return unauthorized()
         stats, recent, chains = await asyncio.to_thread(read_history, ctx.db.path, dashboard_rows)
         keys = []
-        for key in ctx.db.list_keys(enabled_only=True):
+        disabled = []
+        for key in ctx.db.list_keys():
+            row_stats = stats.get(key.id, {})
+            if not key.enabled:
+                disabled.append({
+                    "id": key.id, "provider": key.provider, "label": key.label,
+                    "hint": key.hint, "health": "DISABLED", "cooldown": 0.0,
+                    "rpm": 0, **row_stats,
+                })
+                continue
             state = ctx.states.get(key.id)
             health = Health.LIVE if state.is_available() else state.health
             keys.append({
-                "id": key.id, "provider": key.provider, "health": health.name,
+                "id": key.id, "provider": key.provider, "label": key.label,
+                "hint": key.hint, "health": health.name,
                 "cooldown": state.cooldown_remaining(), "rpm": ctx.pool.rpm(key.id),
-                **stats.get(key.id, {}),
+                **row_stats,
             })
         age = ctx.router.index_age()
-        fields = ("ts", "provider", "model", "status_code", "total_tokens", "latency_ms")
+        fields = ("ts", "provider", "model", "key_id", "status_code", "total_tokens", "latency_ms")
         return {
             "sampled_at": time.time(), "keys": keys, "default": ctx.router._global_default,
             "jobs": queue_summary(ctx),
-            "disabled": [{"id": k.id, "provider": k.provider} for k in ctx.db.list_keys() if not k.enabled],
+            "disabled": disabled,
             "provider_stats": provider_stats(ctx.db),
             "strategy": ctx.settings.strategy,
             "index_age_seconds": int(age) if math.isfinite(age) else None,
