@@ -6,6 +6,7 @@ import time
 from dataclasses import replace
 
 from .config import Settings, home
+from .context import merged_providers
 from .logs import prune_old_logs
 from .tiers import TIER_BY_NAME, load_overrides
 
@@ -41,13 +42,22 @@ class Refresh:
         fields = {name: getattr(settings, name) for name in LIVE_FIELDS}
         overrides = ctx.prefs.tier_overrides()
         price_ov = ctx.prefs.price_overrides()
-        snapshot = (fields, overrides, price_ov, ctx.prefs.aliases(), ctx.prefs.global_default(),
-                    ctx.prefs.provider_defaults())
+        prov_stamp = ctx.db.custom_providers_stamp()
+        snapshot = (
+            fields,
+            overrides,
+            price_ov,
+            ctx.prefs.aliases(),
+            ctx.prefs.global_default(),
+            ctx.prefs.provider_defaults(),
+            settings.custom_providers,
+            prov_stamp,
+        )
         if snapshot == self.applied:
             return
-        updated = replace(ctx.settings, **fields)
+        updated = replace(ctx.settings, **fields, custom_providers=settings.custom_providers)
         # Validate the whole snapshot before publishing it in one event-loop turn.
-        aliases, default, defaults = snapshot[3:]
+        aliases, default, defaults = snapshot[3:6]
         for mapping in (aliases, defaults):
             if not all(isinstance(v, str) for v in mapping.values()):
                 raise ValueError("Invalid routing preference")
@@ -56,6 +66,9 @@ class Refresh:
             raise ValueError("Invalid model tier")
         prices = {**updated.price_overrides, **price_ov}
         load_overrides(tiers, prices)
+        next_providers = merged_providers(updated, ctx.db)
+        ctx.providers = router.providers = next_providers
+        router._known_ids = set(next_providers)
         router.set_preferences(aliases, default, defaults)
         ctx.settings = router.settings = updated
         ctx.pool.default_cooldown = updated.default_cooldown

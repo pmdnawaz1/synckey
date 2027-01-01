@@ -109,6 +109,26 @@ CREATE TABLE IF NOT EXISTS routing_chains (
     chain      TEXT    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_routing_chains_ts ON routing_chains(ts);
+
+CREATE TABLE IF NOT EXISTS custom_providers (
+    id               TEXT    PRIMARY KEY,
+    name             TEXT    NOT NULL,
+    base_url         TEXT    NOT NULL,
+    protocol         TEXT    NOT NULL DEFAULT 'openai',
+    auth             TEXT    NOT NULL DEFAULT 'bearer',
+    chat_path        TEXT    NOT NULL DEFAULT '',
+    models_path      TEXT    NOT NULL DEFAULT '/models',
+    env_json         TEXT    NOT NULL DEFAULT '[]',
+    headers_json     TEXT    NOT NULL DEFAULT '{}',
+    options_json     TEXT    NOT NULL DEFAULT '{}',
+    custom_spec_json TEXT    NOT NULL DEFAULT '',
+    signup           TEXT    NOT NULL DEFAULT '',
+    source           TEXT    NOT NULL DEFAULT 'manual',
+    last_verified_at REAL,
+    last_latency_ms  INTEGER,
+    caps_json        TEXT    NOT NULL DEFAULT '{}',
+    updated_at       REAL    NOT NULL
+);
 """
 
 USAGE_COLS = (
@@ -171,6 +191,7 @@ class Database:
             key_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(keys)").fetchall()}
             if "hint" not in key_cols:
                 self.conn.execute("ALTER TABLE keys ADD COLUMN hint TEXT NOT NULL DEFAULT ''")
+        self.seed_default_providers()
 
     def close(self) -> None:
         self.conn.close()
@@ -223,6 +244,184 @@ class Database:
         cur = self.conn.execute("DELETE FROM keys WHERE id=?", (key_id,))
         self.conn.commit()
         return cur.rowcount > 0
+
+    # custom providers (stored in SQLite, live-reloaded by gateway)
+    def upsert_custom_provider(self, spec: dict) -> None:
+        pid = str(spec["id"]).strip().lower()
+        now = time.time()
+        self.conn.execute(
+            "INSERT INTO custom_providers("
+            "  id, name, base_url, protocol, auth, chat_path, models_path, "
+            "  env_json, headers_json, options_json, custom_spec_json, signup, "
+            "  source, last_verified_at, last_latency_ms, caps_json, updated_at"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "  name=excluded.name, base_url=excluded.base_url, protocol=excluded.protocol, "
+            "  auth=excluded.auth, chat_path=excluded.chat_path, models_path=excluded.models_path, "
+            "  env_json=excluded.env_json, headers_json=excluded.headers_json, "
+            "  options_json=excluded.options_json, custom_spec_json=excluded.custom_spec_json, "
+            "  signup=excluded.signup, source=excluded.source, "
+            "  last_verified_at=excluded.last_verified_at, last_latency_ms=excluded.last_latency_ms, "
+            "  caps_json=excluded.caps_json, updated_at=excluded.updated_at",
+            (
+                pid,
+                str(spec.get("name") or pid),
+                str(spec["base_url"]).rstrip("/"),
+                str(spec.get("protocol") or "openai").lower(),
+                str(spec.get("auth") or "bearer"),
+                str(spec.get("chat_path") or ""),
+                str(spec.get("models_path") or "/models"),
+                json.dumps(list(spec.get("env") or ())),
+                json.dumps(dict(spec.get("extra_headers") or {})),
+                json.dumps(dict(spec.get("options") or {})),
+                json.dumps(spec["custom_spec"]) if spec.get("custom_spec") else "",
+                str(spec.get("signup") or ""),
+                str(spec.get("source") or "manual"),
+                spec.get("last_verified_at"),
+                spec.get("last_latency_ms"),
+                json.dumps(dict(spec.get("caps") or {})),
+                now,
+            ),
+        )
+        self.conn.commit()
+
+    def _row_to_provider_dict(self, r: sqlite3.Row) -> dict:
+        def _load(val: str | None, fallback):
+            if not val:
+                return fallback
+            try:
+                return json.loads(val)
+            except ValueError:
+                return fallback
+
+        return {
+            "id": r["id"],
+            "name": r["name"],
+            "base_url": r["base_url"],
+            "protocol": r["protocol"] or "openai",
+            "auth": r["auth"] or "bearer",
+            "chat_path": r["chat_path"] or "",
+            "models_path": r["models_path"] or "/models",
+            "env": _load(r["env_json"], []),
+            "extra_headers": _load(r["headers_json"], {}),
+            "options": _load(r["options_json"], {}),
+            "custom_spec": _load(r["custom_spec_json"], None),
+            "signup": r["signup"] or "",
+            "source": r["source"] or "manual",
+            "last_verified_at": r["last_verified_at"],
+            "last_latency_ms": r["last_latency_ms"],
+            "caps": _load(r["caps_json"], {}),
+            "updated_at": r["updated_at"],
+        }
+
+    def list_custom_providers(self) -> list[dict]:
+        rows = self.conn.execute("SELECT * FROM custom_providers ORDER BY id").fetchall()
+        return [self._row_to_provider_dict(r) for r in rows]
+
+    def get_custom_provider(self, provider_id: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM custom_providers WHERE id=?", (provider_id.strip().lower(),)
+        ).fetchone()
+        return self._row_to_provider_dict(row) if row else None
+
+    def delete_custom_provider(self, provider_id: str) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM custom_providers WHERE id=?", (provider_id.strip().lower(),)
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def update_custom_provider_probe(
+        self,
+        provider_id: str,
+        *,
+        latency_ms: int | None,
+        caps: dict | None = None,
+        base_url: str | None = None,
+        models_path: str | None = None,
+        auth: str | None = None,
+        protocol: str | None = None,
+    ) -> bool:
+        existing = self.get_custom_provider(provider_id)
+        if not existing:
+            return False
+        existing["last_verified_at"] = time.time()
+        existing["last_latency_ms"] = latency_ms
+        if caps is not None:
+            existing["caps"] = {**existing.get("caps", {}), **caps}
+        if base_url:
+            existing["base_url"] = base_url.rstrip("/")
+        if models_path:
+            existing["models_path"] = models_path
+        if auth:
+            existing["auth"] = auth
+        if protocol:
+            existing["protocol"] = protocol
+        self.upsert_custom_provider(existing)
+        return True
+
+    def seed_default_providers(self, *, force: bool = False) -> int:
+        """Seed SQLite custom_providers once from catalog/providers.json.
+
+        Uses INSERT OR IGNORE so user edits are never overwritten, and records
+        ``catalog_seeded_v1`` in meta so deleted seed providers stay deleted.
+        """
+        if not force and self.get_meta("catalog_seeded_v1"):
+            return 0
+        from .catalog import load_providers_seed
+
+        now = time.time()
+        inserted = 0
+        for spec in load_providers_seed():
+            if not isinstance(spec, dict) or not spec.get("id") or not spec.get("base_url"):
+                continue
+            pid = str(spec["id"]).strip().lower()
+            opts = {}
+            for key in (
+                "patterns",
+                "strip_assistant_reasoning",
+                "max_request_tokens",
+                "request_limit_note",
+                "transcription_path",
+                "transcription_models",
+            ):
+                if key in spec:
+                    opts[key] = spec[key]
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO custom_providers("
+                "  id, name, base_url, protocol, auth, chat_path, models_path, "
+                "  env_json, headers_json, options_json, custom_spec_json, signup, "
+                "  source, last_verified_at, last_latency_ms, caps_json, updated_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    pid,
+                    str(spec.get("name") or pid),
+                    str(spec["base_url"]).rstrip("/"),
+                    str(spec.get("protocol") or "openai").lower(),
+                    str(spec.get("auth") or "bearer"),
+                    str(spec.get("chat_path") or ""),
+                    str(spec.get("models_path") or "/models"),
+                    json.dumps(list(spec.get("env") or ())),
+                    json.dumps(dict(spec.get("extra_headers") or {})),
+                    json.dumps(opts),
+                    "",
+                    str(spec.get("signup") or ""),
+                    "seed",
+                    None,
+                    None,
+                    json.dumps({"notes": spec["notes"]} if spec.get("notes") else {}),
+                    now,
+                ),
+            )
+            inserted += cur.rowcount or 0
+        self.set_meta("catalog_seeded_v1", "1")
+        return inserted
+
+    def custom_providers_stamp(self) -> tuple[int, float]:
+        row = self.conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM custom_providers"
+        ).fetchone()
+        return int(row[0] or 0), float(row[1] or 0.0)
 
     def set_key_enabled(self, key_id: int, enabled: bool) -> bool:
         cur = self.conn.execute("UPDATE keys SET enabled=? WHERE id=?", (1 if enabled else 0, key_id))

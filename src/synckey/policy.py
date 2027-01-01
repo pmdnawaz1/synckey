@@ -6,9 +6,10 @@ import time
 
 import httpx
 
+from .catalog import load_protocols_seed
 from .tiers import load_catalog, model_price
 
-CATALOG_URL = "https://openrouter.ai/api/v1/models"
+CATALOG_URL = str(load_protocols_seed().get("sources", {}).get("openrouter_catalog", "https://openrouter.ai/api/v1/models"))
 
 
 def parse_catalog(payload):

@@ -19,6 +19,13 @@ from .config import ensure_home, generate_unified_key, home
 from .context import Context
 from .db import sha256
 from .logs import format_bytes, log_storage_stats, prune_old_logs, read_log_lines
+from .models_dev import (
+    MIN_QUERY_LEN,
+    CatalogProvider,
+    fetch_catalog,
+    parse_selection,
+    search_providers,
+)
 from .state import Health
 from .tiers import (
     TIER_BY_NAME,
@@ -263,22 +270,723 @@ def health_text(h: Health, remaining: float = 0) -> Text:
     return Text("LIVE", style="green")
 
 
-@app.command()
-def providers():
-    """List every supported provider and where to get a key."""
+providers_app = typer.Typer(
+    help="List, add (with models.dev lookup), or remove custom providers.",
+    invoke_without_command=True,
+    no_args_is_help=False,
+)
+app.add_typer(providers_app, name="providers")
+
+
+@providers_app.callback()
+def providers_main(ctx_: typer.Context):
+    """List every supported provider (built-in and custom) with protocol and status."""
+    if ctx_.invoked_subcommand is not None:
+        return
     ctx = load_ctx()
     configured = set(ctx.db.providers_with_keys())
-    table = Table(title="Supported providers")
+    table = Table(title="Supported providers  (add: synckey providers add <name|url>  ·  inspect: synckey providers show <id>)")
     table.add_column("id", style="cyan", no_wrap=True)
     table.add_column("name")
+    table.add_column("protocol", no_wrap=True)
+    table.add_column("src", style="dim", no_wrap=True)
     table.add_column("keys", justify="right")
     table.add_column("auth", style="dim")
-    table.add_column("get a key", style="blue")
+    table.add_column("latency", justify="right", style="dim")
     for pid, prov in sorted(ctx.providers.items()):
         n = len(ctx.db.list_keys(provider=pid))
         flag = f"[green]{n}[/]" if pid in configured else str(n)
-        table.add_row(pid, prov.name, flag, prov.auth, prov.signup or prov.notes or "")
+        lat = f"{prov.last_latency_ms}ms" if prov.last_latency_ms is not None else "—"
+        table.add_row(pid, prov.name, prov.protocol, prov.source, flag, prov.auth, lat)
     console.print(table)
+    ctx.close()
+
+
+def _save_custom_provider(ctx: Context, spec: dict) -> None:
+    """Persist a custom provider in SQLite (live-reloaded by gateway, zero restart)."""
+    ctx.db.upsert_custom_provider(spec)
+    ctx.reload_providers()
+
+
+def _read_json_prompt(label: str) -> dict:
+    """Prompt for a single-line or pasted JSON object with strict validation + retry."""
+    import json as _json
+
+    while True:
+        console.print(f"[bold]{label}[/] (paste valid JSON, then Enter; empty line to cancel)")
+        raw = typer.prompt(">", default="", show_default=False).strip()
+        if not raw:
+            raise typer.Abort()
+        try:
+            obj = _json.loads(raw)
+        except ValueError as exc:
+            err_con.print(f"[red]Invalid JSON:[/] {exc}. Fix trailing commas/comments and try again.")
+            continue
+        if not isinstance(obj, dict):
+            err_con.print("[red]Expected a JSON object ({...}).[/]")
+            continue
+        return obj
+
+
+def _run_custom_mapping_wizard(base_url: str, default_auth: str) -> tuple[str, dict] | None:
+    """Hardened wizard for non-standard REST APIs: ranked choices, preserved statics, dry-run."""
+    from .adapters import (
+        AdapterError,
+        dry_run_custom_spec,
+        find_text_candidates,
+        find_token_candidates,
+    )
+
+    console.print(
+        Panel.fit(
+            "This endpoint doesn't look like OpenAI, Anthropic, or Gemini.\n"
+            "We'll map its request & response with a safe JSON template (zero eval, dry-run verified).",
+            title="Custom API mapping",
+            border_style="yellow",
+        )
+    )
+    if not typer.confirm("Set up a custom API mapping now?", default=False):
+        return None
+
+    chat_path = typer.prompt("POST path (e.g. /v2/generate)", default="/chat/completions").strip()
+    if not chat_path.startswith("/"):
+        chat_path = "/" + chat_path
+
+    auth_header = typer.prompt(
+        "Auth header name (e.g. X-API-Token, or Enter for standard auth)",
+        default="",
+        show_default=False,
+    ).strip()
+    auth_prefix = ""
+    auth_style = default_auth
+    if auth_header:
+        auth_prefix = typer.prompt(
+            f"Prefix before key in {auth_header} (e.g. 'Bearer ' or Enter for none)",
+            default="",
+            show_default=False,
+        )
+        auth_style = f"header:{auth_header}"
+
+    try:
+        sample_req = _read_json_prompt("Sample REQUEST JSON from the provider's docs")
+        sample_res = _read_json_prompt("Sample RESPONSE JSON from the provider's docs")
+    except typer.Abort:
+        return None
+
+    # Preserve every static field in sample_req; only swap fields the user picks.
+    tmpl = dict(sample_req)
+    req_keys = list(tmpl.keys())
+    console.print("\n[bold]Request fields found:[/] " + ", ".join(f"[cyan]{i+1}[/] {k}" for i, k in enumerate(req_keys)))
+
+    def _pick_req_key(purpose: str, required: bool = False) -> str | None:
+        while True:
+            raw = typer.prompt(
+                f"Which field is {purpose}? (number or key name" + ("" if required else ", Enter to skip") + ")",
+                default="",
+                show_default=False,
+            ).strip()
+            if not raw and not required:
+                return None
+            if raw.isdigit() and 1 <= int(raw) <= len(req_keys):
+                return req_keys[int(raw) - 1]
+            if raw in tmpl:
+                return raw
+            err_con.print("[yellow]Pick a valid field number or key name.[/]")
+
+    model_key = _pick_req_key("model")
+    if model_key:
+        tmpl[model_key] = "{{model}}"
+    msg_key = _pick_req_key("messages (full array) OR prompt (last user text)", required=True)
+    if msg_key:
+        is_list = isinstance(sample_req.get(msg_key), list)
+        tmpl[msg_key] = "{{messages}}" if is_list else "{{prompt}}"
+    sys_key = _pick_req_key("system prompt")
+    if sys_key:
+        tmpl[sys_key] = "{{system}}"
+    max_key = _pick_req_key("max_tokens")
+    if max_key:
+        tmpl[max_key] = "{{max_tokens}}"
+
+    # Ranked response text candidates — user ALWAYS picks explicitly.
+    text_cands = find_text_candidates(sample_res)
+    if not text_cands:
+        err_con.print("[red]No string fields found in sample response JSON.[/]")
+        return None
+    console.print("\n[bold]Reply text candidates (ranked):[/]")
+    for idx, (path, prev) in enumerate(text_cands[:12], start=1):
+        console.print(f"  [cyan]{idx:2d}[/] {path}  [dim]= {prev!r}[/]")
+    pick = typer.prompt("Pick reply text field number (or type exact dot path)").strip()
+    if pick.isdigit() and 1 <= int(pick) <= len(text_cands[:12]):
+        res_text_path = text_cands[int(pick) - 1][0]
+    else:
+        res_text_path = pick
+
+    # Optional token fields — only suggest token-named numeric keys.
+    tok_cands = find_token_candidates(sample_res)
+    res_in = res_out = res_err = ""
+    if tok_cands:
+        console.print("\n[bold]Token count candidates (optional):[/]")
+        for idx, (path, val) in enumerate(tok_cands[:10], start=1):
+            console.print(f"  [cyan]{idx:2d}[/] {path}  [dim]= {val}[/]")
+        p_in = typer.prompt("Input tokens field (number/path, Enter to skip)", default="", show_default=False).strip()
+        if p_in:
+            res_in = tok_cands[int(p_in) - 1][0] if (p_in.isdigit() and 1 <= int(p_in) <= len(tok_cands[:10])) else p_in
+        p_out = typer.prompt("Output tokens field (number/path, Enter to skip)", default="", show_default=False).strip()
+        if p_out:
+            res_out = tok_cands[int(p_out) - 1][0] if (p_out.isdigit() and 1 <= int(p_out) <= len(tok_cands[:10])) else p_out
+
+    res_err = typer.prompt(
+        "Optional error field path (e.g. error.message, Enter to skip)",
+        default="",
+        show_default=False,
+    ).strip()
+
+    spec: dict = {
+        "chat_path": chat_path,
+        "req_template": tmpl,
+        "res_text_path": res_text_path,
+    }
+    if auth_header:
+        spec["auth_header"] = auth_header
+        spec["auth_prefix"] = auth_prefix
+    if res_in:
+        spec["res_in_tokens_path"] = res_in
+    if res_out:
+        spec["res_out_tokens_path"] = res_out
+    if res_err:
+        spec["res_error_path"] = res_err
+
+    # Mandatory dry-run preview against the user's sample response.
+    import json as _json
+
+    try:
+        preview_text, preview_tok = dry_run_custom_spec(spec, sample_res)
+    except AdapterError as exc:
+        err_con.print(f"[red]Dry-run failed:[/] {exc}")
+        return None
+
+    console.print(
+        Panel.fit(
+            f"POST {base_url.rstrip('/')}{chat_path}\n"
+            f"req template: {_json.dumps(tmpl)}\n"
+            f"extracted reply: [green]{preview_text[:120]!r}[/]\n"
+            f"extracted tokens: in={preview_tok[0]} out={preview_tok[1]} total={preview_tok[2]}",
+            title="Dry-run preview",
+            border_style="green",
+        )
+    )
+    if not typer.confirm("Save this custom mapping?", default=True):
+        return None
+    return auth_style, spec
+
+
+def _pick_catalog_models(cp: CatalogProvider) -> list:
+    """Let the user choose models (with optional filter) from a models.dev provider."""
+    models = list(cp.models)
+    if not models:
+        console.print(f"[dim]No models listed in models.dev for {cp.name}.[/]")
+        return []
+
+    filtered = models
+    if len(models) > 25:
+        q = typer.prompt(
+            f"{cp.name} has {len(models)} models — filter by keyword (Enter to show first 25)",
+            default="",
+            show_default=False,
+        ).strip().lower()
+        if q:
+            filtered = [m for m in models if q in m.id.lower() or q in m.name.lower()]
+            if not filtered:
+                console.print(f"[yellow]No models matched '{q}'. Showing first 25.[/]")
+                filtered = models[:25]
+        else:
+            filtered = models[:25]
+
+    table = Table(title=f"{cp.name} models from models.dev ({len(filtered)} shown / {len(models)} total)")
+    table.add_column("#", justify="right", style="cyan", no_wrap=True)
+    table.add_column("model id", style="cyan")
+    table.add_column("tier")
+    table.add_column("in $/M", justify="right")
+    table.add_column("out $/M", justify="right")
+    for idx, m in enumerate(filtered, start=1):
+        t_val = model_tier(m.id) or m.suggested_tier
+        t_name = TIER_NAMES.get(t_val or 0, "—")
+        in_s = f"${m.cost_in:g}" if m.cost_in is not None else "—"
+        out_s = f"${m.cost_out:g}" if m.cost_out is not None else "—"
+        table.add_row(str(idx), m.id, t_name, in_s, out_s)
+    console.print(table)
+
+    raw = typer.prompt(
+        "Select models (e.g. 1,3,5 or 1-4 or 'all', Enter to skip)",
+        default="",
+        show_default=False,
+    ).strip()
+    indices = parse_selection(raw, len(filtered))
+    return [filtered[i] for i in indices]
+
+
+def _apply_models_dev_selection(ctx: Context, pid: str, chosen: list) -> None:
+    """Save chosen models.dev models into the live index plus tier/price overrides."""
+    if not chosen:
+        return
+    ctx.router.merge_provider_models(pid, [m.id for m in chosen])
+    priced = 0
+    tiered = 0
+    for m in chosen:
+        if m.cost_in is not None and m.cost_out is not None:
+            ctx.prefs.set_price_override(m.id, m.cost_in, m.cost_out)
+            priced += 1
+        if model_tier(m.id) is None and m.suggested_tier is not None:
+            t_name = TIER_NAMES.get(m.suggested_tier)
+            if t_name:
+                ctx.prefs.set_tier_override(m.id, t_name)
+                tiered += 1
+    console.print(
+        f"[green]Saved[/] {len(chosen)} model(s) for [cyan]{pid}[/] "
+        f"({priced} with $/M prices, {tiered} with suggested tiers)."
+    )
+
+
+def _add_provider_from_url(ctx: Context, raw_url: str) -> str | None:
+    """Probe an arbitrary URL, auto-detect protocol (or launch hardened custom wizard), and save to SQLite."""
+    from .probe import probe_endpoint
+
+    url = raw_url.strip().rstrip("/")
+    pid = typer.prompt("Provider id (short lowercase slug, e.g. myapi)").strip().lower()
+    if not pid or not all(c.isalnum() or c in "_-" for c in pid):
+        err_con.print("[red]Invalid provider id (use letters, numbers, '-' or '_').[/]")
+        return None
+    name = typer.prompt("Display name", default=pid).strip() or pid
+    secret = _prompt_masked_keys(f"{name} API key (Enter if local/no auth)").strip()
+
+    console.print(f"[dim]Probing {url}...[/]")
+    probe = probe_endpoint(url, secret=secret or None)
+    custom_spec = None
+    protocol = probe.protocol
+    auth = probe.auth
+    final_url = probe.base_url
+    models_path = probe.models_path
+    chat_path = ""
+    source = "probe"
+
+    if probe.ok and protocol:
+        console.print(f"[green]Detected:[/] {probe.note} (auth={auth})")
+    else:
+        console.print(f"[yellow]Auto-probe did not match OpenAI/Anthropic/Gemini:[/] {probe.note}")
+        wiz = _run_custom_mapping_wizard(url, auth)
+        if wiz is None:
+            return None
+        auth, custom_spec = wiz
+        protocol = "custom"
+        chat_path = custom_spec["chat_path"]
+        source = "custom"
+
+    spec: dict = {
+        "id": pid,
+        "name": name,
+        "base_url": final_url,
+        "protocol": protocol,
+        "auth": auth,
+        "chat_path": chat_path,
+        "models_path": models_path,
+        "custom_spec": custom_spec,
+        "source": source,
+        "last_verified_at": time.time() if probe.ok else None,
+        "last_latency_ms": probe.latency_ms,
+        "caps": {"models_endpoint": probe.ok, "model_count": len(probe.models)},
+    }
+    _save_custom_provider(ctx, spec)
+    console.print(f"[green]Saved provider[/] [cyan]{pid}[/] (protocol={protocol}, live-reloaded in gateway)")
+
+    if secret:
+        for s in (x.strip() for x in secret.split(",") if x.strip()):
+            _add_one_key(ctx, pid, s, None, 1, None, None)
+
+    if probe.models:
+        ctx.router.merge_provider_models(pid, probe.models)
+        console.print(f"[green]Indexed[/] {len(probe.models)} discovered model(s).")
+        if not ctx.prefs.provider_default(pid):
+            dflt = typer.prompt("Default model (Enter to skip)", default=probe.models[0]).strip()
+            if dflt:
+                ctx.prefs.set_provider_default(pid, dflt)
+    return pid
+
+
+def _add_provider_from_models_dev(
+    ctx: Context,
+    query: str,
+    *,
+    force_refresh: bool = False,
+) -> str | None:
+    """Search models.dev for providers matching query (>=4 letters) and walk through adding one."""
+    from .probe import detect_protocol_from_models_dev
+
+    if len(query.strip()) < MIN_QUERY_LEN:
+        err_con.print(f"[yellow]Type at least {MIN_QUERY_LEN} letters to search models.dev.[/]")
+        return None
+    console.print(f"[dim]Searching models.dev for '{query}'...[/]")
+    catalog = fetch_catalog(force=force_refresh)
+    if catalog is None:
+        err_con.print("[yellow]Could not reach models.dev (offline or disabled).[/]")
+        return None
+    matches = search_providers(query, catalog)
+    if not matches:
+        console.print(f"[yellow]No providers matched '{query}' on models.dev.[/]")
+        return None
+
+    table = Table(title=f"models.dev matches for '{query}'")
+    table.add_column("#", justify="right", style="cyan", no_wrap=True)
+    table.add_column("id", style="cyan", no_wrap=True)
+    table.add_column("name")
+    table.add_column("protocol")
+    table.add_column("base_url", style="blue")
+    table.add_column("env", style="dim")
+    table.add_column("models", justify="right")
+    for idx, cp in enumerate(matches, start=1):
+        proto, _, note = detect_protocol_from_models_dev(cp.npm, cp.base_url)
+        proto_cell = proto or "[red]unsupported[/]"
+        table.add_row(
+            str(idx),
+            cp.id,
+            cp.name,
+            proto_cell,
+            cp.base_url or "(enter manually)",
+            ", ".join(cp.env[:2]),
+            str(len(cp.models)),
+        )
+    console.print(table)
+
+    pick = typer.prompt("Pick provider number (Enter to cancel)", default="", show_default=False).strip()
+    if not pick:
+        return None
+    if not pick.isdigit() or not (1 <= int(pick) <= len(matches)):
+        err_con.print("[red]Invalid selection.[/]")
+        return None
+    cp = matches[int(pick) - 1]
+
+    proto, default_auth, proto_note = detect_protocol_from_models_dev(cp.npm, cp.base_url)
+    if proto is None:
+        err_con.print(f"[red]Unsupported protocol:[/] {proto_note}")
+        if not typer.confirm("Enter an OpenAI-compatible proxy base URL instead?", default=False):
+            return None
+        proto = "openai"
+        default_auth = "bearer"
+    else:
+        console.print(f"[dim]Detected protocol: {proto} ({proto_note})[/]")
+
+    base_url = typer.prompt("Base URL (confirm or edit)", default=cp.base_url).strip().rstrip("/")
+    if not base_url.startswith(("http://", "https://")):
+        err_con.print("[red]Base URL must start with http:// or https://[/]")
+        return None
+
+    auth = typer.prompt(
+        "Auth style (bearer | x-api-key | x-goog-api-key | query:PARAM | none)",
+        default=default_auth,
+    ).strip()
+    if auth not in ("bearer", "x-api-key", "x-goog-api-key", "none") and not auth.startswith("query:"):
+        err_con.print("[red]Invalid auth style.[/]")
+        return None
+
+    pid = cp.id.lower()
+    chat_path = "/messages" if proto == "anthropic" else ""
+    spec: dict = {
+        "id": pid,
+        "name": cp.name,
+        "base_url": base_url,
+        "protocol": proto,
+        "chat_path": chat_path,
+        "models_path": "/models",
+        "auth": auth,
+        "env": list(cp.env),
+        "signup": cp.doc,
+        "source": "models.dev",
+    }
+    _save_custom_provider(ctx, spec)
+    console.print(
+        f"[green]Added provider[/] [cyan]{pid}[/] ({cp.name}) -> {base_url} "
+        f"[dim](protocol={proto}, live-reloaded)[/]"
+    )
+
+    chosen = _pick_catalog_models(cp)
+    _apply_models_dev_selection(ctx, pid, chosen)
+
+    if auth != "none":
+        entered = _prompt_masked_keys(
+            f"{cp.name} API key (one or comma-separated, Enter to skip)"
+        ).strip()
+        if entered:
+            for s in (x.strip() for x in entered.split(",") if x.strip()):
+                _add_one_key(ctx, pid, s, None, 1, None, None)
+
+    if chosen and not ctx.prefs.provider_default(pid):
+        dflt = typer.prompt(
+            f"Default model for {pid} (Enter to skip)",
+            default=chosen[0].id,
+            show_default=True,
+        ).strip()
+        if dflt:
+            ctx.prefs.set_provider_default(pid, dflt)
+            console.print(f"[green]Set {pid} default ->[/] [cyan]{dflt}[/]")
+    return pid
+
+
+@providers_app.command("add")
+def providers_add(
+    query: str = typer.Argument(None, help="Provider name (4+ letters searches models.dev), id, or base URL."),
+    base_url: str = typer.Argument(None, help="Optional base URL (saves directly, skips models.dev)."),
+    name: str = typer.Option(None, "--name", help="Display name (manual add)."),
+    protocol: str = typer.Option("openai", "--protocol", help="openai | anthropic | gemini | custom"),
+    auth: str = typer.Option("bearer", "--auth", help="bearer | x-api-key | x-goog-api-key | query:PARAM | none"),
+    chat_path: str = typer.Option("", "--chat-path", help="Custom chat endpoint path."),
+    env: str = typer.Option(None, "--env", help="Env var name for --from-env."),
+    models_path: str = typer.Option("/models", "--models-path", help="Models endpoint path."),
+    refresh: bool = typer.Option(False, "--refresh", "-r", help="Force re-fetch models.dev catalog."),
+):
+    """Add a provider (saved to SQLite, live-reloaded with zero restart).
+
+    Examples:
+      synckey providers add fire                          # search models.dev + pick models
+      synckey providers add https://api.example.com/v1    # auto-probe URL & detect protocol
+      synckey providers add localai http://127.0.0.1:1234/v1 --auth none
+    """
+    from .adapters import SUPPORTED_PROTOCOLS
+
+    ctx = load_ctx()
+
+    # Manual direct endpoint add.
+    if query and base_url:
+        pid = query.strip().lower()
+        url = base_url.strip().rstrip("/")
+        proto = protocol.strip().lower()
+        if not url.startswith(("http://", "https://")):
+            err_con.print("[red]Base URL must start with http:// or https://[/]")
+            ctx.close()
+            raise typer.Exit(1)
+        if proto not in SUPPORTED_PROTOCOLS:
+            err_con.print(f"[red]Protocol must be one of:[/] {', '.join(SUPPORTED_PROTOCOLS)}")
+            ctx.close()
+            raise typer.Exit(1)
+        if auth not in ("bearer", "x-api-key", "x-goog-api-key", "none") and not auth.startswith("query:"):
+            err_con.print("[red]Invalid --auth style.[/]")
+            ctx.close()
+            raise typer.Exit(1)
+        spec: dict = {
+            "id": pid,
+            "name": name or pid,
+            "base_url": url,
+            "protocol": proto,
+            "chat_path": chat_path,
+            "models_path": models_path,
+            "auth": auth,
+            "env": [e.strip() for e in env.split(",") if e.strip()] if env else [],
+            "source": "manual",
+        }
+        _save_custom_provider(ctx, spec)
+        console.print(
+            f"[green]Added provider[/] [cyan]{pid}[/] -> {url} "
+            f"(protocol={proto}, auth={auth}, live-reloaded)"
+        )
+        ctx.close()
+        return
+
+    if not sys.stdin.isatty():
+        err_con.print("[red]Pass <id> <base_url> for non-interactive use.[/]")
+        ctx.close()
+        raise typer.Exit(1)
+
+    q = (query or "").strip()
+    if q.startswith(("http://", "https://")):
+        added = _add_provider_from_url(ctx, q)
+        ctx.close()
+        if added is None:
+            raise typer.Exit(1)
+        return
+
+    while len(q) < MIN_QUERY_LEN:
+        q = typer.prompt(
+            f"Provider name ({MIN_QUERY_LEN}+ letters for models.dev) or http(s):// URL"
+        ).strip()
+        if not q:
+            ctx.close()
+            return
+        if q.startswith(("http://", "https://")):
+            added = _add_provider_from_url(ctx, q)
+            ctx.close()
+            if added is None:
+                raise typer.Exit(1)
+            return
+
+    added = _add_provider_from_models_dev(ctx, q, force_refresh=refresh)
+    ctx.close()
+    if added is None:
+        raise typer.Exit(1)
+
+
+@providers_app.command("show")
+def providers_show(provider_id: str = typer.Argument(..., help="Provider id to inspect.")):
+    """Show a provider's protocol card, exact outbound URL, auth, and wire shape."""
+    from .adapters import wire_preview
+
+    pid = provider_id.strip().lower()
+    ctx = load_ctx()
+    prov = ctx.providers.get(pid)
+    if not prov:
+        err_con.print(f"[red]Unknown provider '{pid}'.[/]")
+        ctx.close()
+        raise typer.Exit(1)
+    wp = wire_preview(prov)
+    keys = ctx.db.list_keys(provider=pid)
+    models = sorted(m for m, ps in ctx.router.index.items() if pid in ps)
+    verified = fmt_ago(prov.last_verified_at) if prov.last_verified_at else "never"
+    lat = f"{prov.last_latency_ms}ms" if prov.last_latency_ms is not None else "—"
+    lines = [
+        f"name:      [bold]{prov.name}[/]   source: [dim]{prov.source}[/]   keys: {len(keys)}",
+        f"protocol:  [cyan]{wp['protocol']}[/]   verified: {verified}   latency: {lat}",
+        f"chat URL:  POST [blue]{wp['chat_url']}[/]",
+        f"models:    GET  [blue]{wp['models_url']}[/] ({len(models)} indexed)",
+        f"auth:      [dim]{wp['auth']}[/]",
+        f"wire req:  [dim]{wp['req']}[/]",
+        f"wire res:  [dim]{wp['res']}[/]",
+    ]
+    if prov.extra_headers:
+        lines.append(f"headers:   {', '.join(sorted(prov.extra_headers))}")
+    if prov.strip_assistant_reasoning:
+        lines.append("quirks:    strip_assistant_reasoning=true")
+    if prov.max_request_tokens:
+        lines.append(f"max req:   {prov.max_request_tokens} tokens ({prov.request_limit_note or 'limit'})")
+    if prov.transcription_path:
+        lines.append(f"audio:     POST {prov.base_url.rstrip('/')}{prov.transcription_path}")
+    console.print(Panel.fit("\n".join(lines), title=f"Provider: {pid}", border_style="cyan"))
+    ctx.close()
+
+
+@providers_app.command("probe")
+def providers_probe(provider_id: str = typer.Argument(..., help="Provider id to verify.")):
+    """Re-verify a provider's endpoint, auth, latency, and models (read-only)."""
+    from .probe import probe_provider
+
+    pid = provider_id.strip().lower()
+    ctx = load_ctx()
+    prov = ctx.providers.get(pid)
+    if not prov:
+        err_con.print(f"[red]Unknown provider '{pid}'.[/]")
+        ctx.close()
+        raise typer.Exit(1)
+    try:
+        secret = ctx.first_secret(pid)
+    except RuntimeError:
+        secret = None
+    console.print(f"[dim]Probing {pid} ({prov.base_url})...[/]")
+    res = probe_provider(prov, secret=secret)
+    color = "green" if res.ok else "red"
+    console.print(f"[{color}]{'OK' if res.ok else 'FAILED'}[/]  {res.note}")
+    if res.ok and res.models:
+        ctx.router.merge_provider_models(pid, res.models)
+    if ctx.db.get_custom_provider(pid):
+        ctx.db.update_custom_provider_probe(
+            pid,
+            latency_ms=res.latency_ms,
+            caps={"models_endpoint": res.ok, "model_count": len(res.models)},
+        )
+    ctx.close()
+    if not res.ok:
+        raise typer.Exit(1)
+
+
+@providers_app.command("export")
+def providers_export(provider_id: str = typer.Argument(..., help="Provider id to export from SQLite (no API keys).")):
+    """Print a shareable, key-free JSON spec for a provider stored in SQLite."""
+    import json as _json
+
+    pid = provider_id.strip().lower()
+    ctx = load_ctx()
+    spec = ctx.db.get_custom_provider(pid)
+    if not spec:
+        err_con.print(f"[red]No provider '{pid}' in SQLite.[/]")
+        ctx.close()
+        raise typer.Exit(1)
+    spec.pop("updated_at", None)
+    spec.pop("last_verified_at", None)
+    spec.pop("last_latency_ms", None)
+    console.print(_json.dumps(spec, indent=2), soft_wrap=True)
+    ctx.close()
+
+
+@providers_app.command("import")
+def providers_import(spec_file: Path = typer.Argument(..., help="Path to a provider JSON spec file.")):
+    """Validate and import a custom provider JSON spec into SQLite (live-reloaded)."""
+    import json as _json
+    from .adapters import SUPPORTED_PROTOCOLS, validate_custom_spec
+
+    try:
+        spec = _json.loads(spec_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        err_con.print(f"[red]Cannot read spec file:[/] {exc}")
+        raise typer.Exit(1)
+    if not isinstance(spec, dict) or not spec.get("id") or not spec.get("base_url"):
+        err_con.print("[red]Spec JSON must contain 'id' and 'base_url'.[/]")
+        raise typer.Exit(1)
+    url = str(spec["base_url"]).strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        err_con.print("[red]base_url must start with http:// or https://[/]")
+        raise typer.Exit(1)
+    proto = str(spec.get("protocol") or "openai").lower()
+    if proto not in SUPPORTED_PROTOCOLS:
+        err_con.print(f"[red]protocol must be one of:[/] {', '.join(SUPPORTED_PROTOCOLS)}")
+        raise typer.Exit(1)
+    if proto == "custom":
+        errs = validate_custom_spec(spec.get("custom_spec") or {})
+        if errs:
+            for e in errs:
+                err_con.print(f"[red]Invalid custom_spec:[/] {e}")
+            raise typer.Exit(1)
+    spec["id"] = str(spec["id"]).strip().lower()
+    spec["base_url"] = url
+    spec["protocol"] = proto
+    spec["source"] = "import"
+
+    ctx = load_ctx()
+    _save_custom_provider(ctx, spec)
+    console.print(f"[green]Imported provider[/] [cyan]{spec['id']}[/] (protocol={proto}, live-reloaded)")
+    ctx.close()
+
+
+@providers_app.command("rm")
+def providers_rm(
+    provider_id: str = typer.Argument(..., help="Provider id to remove from SQLite (and config.toml if defined there)."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+):
+    """Remove a provider from SQLite (and config.toml if defined there)."""
+    pid = provider_id.strip().lower()
+    ctx = load_ctx()
+    in_db = ctx.db.get_custom_provider(pid) is not None
+    remaining = [p for p in ctx.settings.custom_providers if str(p.get("id", "")).lower() != pid]
+    in_toml = len(remaining) != len(ctx.settings.custom_providers)
+    if not in_db and not in_toml:
+        err_con.print(f"[red]No provider '{pid}'.[/]")
+        ctx.close()
+        raise typer.Exit(1)
+    if not yes and sys.stdin.isatty():
+        if not typer.confirm(f"Remove provider '{pid}'?", default=False):
+            console.print("[dim]Aborted.[/]")
+            ctx.close()
+            return
+    if in_db:
+        ctx.db.delete_custom_provider(pid)
+    if in_toml:
+        ctx.settings.custom_providers = remaining
+        ctx.settings.save()
+    console.print(f"[green]Removed provider[/] [cyan]{pid}[/].")
+    ctx.close()
+
+
+@providers_app.command("reset")
+def providers_reset():
+    """Restore any deleted default providers from catalog/providers.json (never overwrites edits)."""
+    ctx = load_ctx()
+    added = ctx.db.seed_default_providers(force=True)
+    ctx.reload_providers()
+    console.print(f"[green]Restored[/] {added} default provider(s) from catalog.")
     ctx.close()
 
 
@@ -1160,6 +1868,15 @@ def setup(
         if not provider:
             break
         if provider not in ctx.providers:
+            if len(provider) >= MIN_QUERY_LEN and typer.confirm(
+                f"'{provider}' isn't built in. Search models.dev for '{provider}'?",
+                default=True,
+            ):
+                added = _add_provider_from_models_dev(ctx, provider)
+                if added:
+                    added_any = True
+                    console.print()
+                continue
             err_con.print(f"[red]Unknown provider '{provider}'.[/] Run `synckey providers` for the list.")
             continue
         secrets = _collect_secrets(ctx, provider, None, None, False)

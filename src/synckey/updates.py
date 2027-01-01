@@ -11,9 +11,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import __version__
+from .catalog import load_protocols_seed
 from .config import home
 
-PYPI_URL = "https://pypi.org/pypi/synckey/json"
+PYPI_URL = str(load_protocols_seed().get("sources", {}).get("pypi", "https://pypi.org/pypi/synckey/json"))
 CACHE_FILE = "update_check.json"
 DEFAULT_TTL_SECONDS = 24 * 3600
 REQUEST_TIMEOUT = 1.5
