@@ -221,7 +221,11 @@ class Router:
             url, headers=prov.auth_headers(secret or ""), params=prov.auth_params(secret or "")
         )
         resp.raise_for_status()
-        return parse_model_ids(resp.json())
+        payload = resp.json()
+        if prov.protocol == "custom":
+            from .adapters import parse_custom_models
+            return parse_custom_models(prov, payload) or parse_model_ids(payload)
+        return parse_model_ids(payload)
 
     def resolve(self, model: str, floor: int | None = None) -> Resolution:
         tier = model_tier(model)

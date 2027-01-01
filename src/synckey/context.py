@@ -9,35 +9,29 @@ from .crypto import SecretBox
 from .db import Database
 from .keypool import KeyPool
 from .prefs import Prefs
-from .providers import BUILTIN, Provider
+from .providers import BUILTIN, Provider, provider_from_spec
 from .router import Router
 from .state import StateStore
 from .tiers import load_catalog, load_overrides
 
 
-def merged_providers(settings: Settings) -> dict[str, Provider]:
-    providers = dict(BUILTIN)
+def merged_providers(settings: Settings, db: Database | None = None) -> dict[str, Provider]:
+    providers: dict[str, Provider] = {}
+    if db is not None:
+        try:
+            for spec in db.list_custom_providers():
+                prov = provider_from_spec(spec, default_source="sqlite")
+                providers[prov.id] = prov
+        except Exception:
+            providers = dict(BUILTIN)
+    else:
+        providers = dict(BUILTIN)
+
+    # config.toml [[providers]] stays supported for version-controlled overrides.
     for spec in settings.custom_providers:
         try:
-            previous = providers.get(spec["id"])
-            prov = Provider(
-                id=spec["id"],
-                name=spec.get("name", spec["id"]),
-                base_url=spec["base_url"],
-                models_path=spec.get("models_path", "/models"),
-                env=tuple(spec.get("env", ())),
-                patterns=tuple(spec.get("patterns", ())),
-                auth=spec.get("auth", "bearer"),
-                signup=spec.get("signup", ""),
-                notes=spec.get("notes", ""),
-                strip_assistant_reasoning=spec.get(
-                    "strip_assistant_reasoning", previous.strip_assistant_reasoning if previous else False
-                ),
-                max_request_tokens=spec.get("max_request_tokens", previous.max_request_tokens if previous else None),
-                request_limit_note=spec.get("request_limit_note", previous.request_limit_note if previous else ""),
-                transcription_path=spec.get("transcription_path", previous.transcription_path if previous else None),
-                transcription_models=tuple(spec.get("transcription_models", previous.transcription_models if previous else ())),
-            )
+            previous = providers.get(str(spec["id"]).strip().lower())
+            prov = provider_from_spec(spec, previous=previous, default_source="toml")
             providers[prov.id] = prov
         except KeyError:
             continue
@@ -47,9 +41,9 @@ def merged_providers(settings: Settings) -> dict[str, Provider]:
 class Context:
     def __init__(self) -> None:
         self.settings = Settings.load()
-        self.providers = merged_providers(self.settings)
         self.box = SecretBox(secret_key_path())
         self.db = Database(db_path())
+        self.providers = merged_providers(self.settings, self.db)
         self.prefs = Prefs(self.db)
         # Tier and price overrides come from two places: config.toml (static,
         # versioned) and the DB (set via `synckey tier set`). DB wins on conflict.
@@ -86,6 +80,11 @@ class Context:
                 if os.environ.get(env):
                     return os.environ[env]
         return None
+
+    def reload_providers(self) -> None:
+        self.providers = merged_providers(self.settings, self.db)
+        self.router.providers = self.providers
+        self.router._known_ids = set(self.providers)
 
     def unified_key_hash(self) -> str | None:
         return self.db.get_meta("unified_key_hash")

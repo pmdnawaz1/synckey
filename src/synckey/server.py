@@ -37,6 +37,13 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __version__
+from .adapters import (
+    AdapterError,
+    normalize_response,
+    openai_sse_chunk,
+    prepare_request,
+    translate_sse_event,
+)
 from .audio import transcriptions
 from .config import home
 from .context import Context
@@ -618,18 +625,17 @@ async def run_request(
         ops.attempt_started(attempt, body["model"])
         count += 1
         payload = deepcopy(body)
-        attempt.provider.sanitize_messages(payload)
-        url = attempt.provider.base_url.rstrip("/") + path
-        headers = {
-            "Content-Type": "application/json",
-            **attempt.provider.auth_headers(attempt.secret),
-        }
-        params = attempt.provider.auth_params(attempt.secret)
+        try:
+            prep = prepare_request(attempt.provider, attempt.secret, path, payload, stream=stream)
+        except AdapterError as exc:
+            last_err, last_status = str(exc)[:200], 502
+            continue
+        url, headers, params, req_body = prep.url, prep.headers, prep.params, prep.body
         started = time.perf_counter()
 
-        if stream:
+        if stream and attempt.provider.protocol != "custom":
             result = await try_stream(
-                ctx, writer, client, url, headers, params, payload, attempt, resolution, started, err_state, attempts
+                ctx, writer, client, url, headers, params, req_body, attempt, resolution, started, err_state, attempts
             )
             last_err, last_status = err_state
             if last_status in (403, 404):
@@ -639,7 +645,7 @@ async def run_request(
             continue
 
         try:
-            resp = await client.post(url, json=payload, headers=headers, params=params)
+            resp = await client.post(url, json=req_body, headers=headers, params=params)
         except httpx.HTTPError as exc:
             ctx.pool.on_failure(attempt.key_id)
             last_err, last_status = str(exc)[:200], 502
@@ -648,8 +654,24 @@ async def run_request(
         latency = int((time.perf_counter() - started) * 1000)
 
         if resp.status_code == 200:
+            try:
+                out_bytes, tokens = normalize_response(attempt.provider, body["model"], resp.content)
+            except AdapterError as exc:
+                msg = str(exc)[:200]
+                last_err, last_status = msg, 502
+                writer.record(
+                    provider=attempt.provider_id,
+                    model=body["model"],
+                    key_id=attempt.key_id,
+                    status_code=502,
+                    latency_ms=latency,
+                    tier=resolution.tier,
+                    error=msg,
+                    stream=stream,
+                )
+                ctx.pool.on_failure(attempt.key_id)
+                continue
             ctx.pool.on_success(attempt.key_id)
-            tokens = extract_usage(resp.content)
             writer.record(
                 provider=attempt.provider_id,
                 model=body["model"],
@@ -661,9 +683,28 @@ async def run_request(
                 status_code=200,
                 latency_ms=latency,
                 tier=resolution.tier,
+                stream=stream,
             )
             _record_routing_chain(ctx, attempts, attempt, body["model"])
-            return Response(content=resp.content, media_type="application/json",
+            if stream and attempt.provider.protocol == "custom":
+                # Single-chunk SSE fallback for custom non-streaming JSON APIs.
+                try:
+                    msg_text = orjson.loads(out_bytes)["choices"][0]["message"]["content"]
+                except Exception:
+                    msg_text = ""
+
+                async def _custom_sse() -> AsyncIterator[bytes]:
+                    yield openai_sse_chunk(body["model"], role="assistant")
+                    yield openai_sse_chunk(body["model"], delta_text=msg_text)
+                    yield openai_sse_chunk(body["model"], finish_reason="stop", usage=tokens)
+                    yield b"data: [DONE]\n\n"
+
+                return StreamingResponse(
+                    _custom_sse(),
+                    media_type="text/event-stream",
+                    headers={"X-Synckey-Model": quote(body["model"], safe="/:@+")},
+                )
+            return Response(content=out_bytes, media_type="application/json",
                             headers={"X-Synckey-Model": quote(body["model"], safe="/:@+")})
 
         retriable, last_err, last_status = classify_failure(
@@ -906,6 +947,7 @@ async def try_stream(
     err_state: list,
     attempts: list[Attempt],
 ) -> Response | None:
+    model_name = str(body.get("model") or resolution.bare_model)
     req = client.build_request("POST", url, json=body, headers=headers, params=params)
     try:
         resp = await client.send(req, stream=True)
@@ -918,7 +960,7 @@ async def try_stream(
         latency = int((time.perf_counter() - started) * 1000)
         await resp.aread()
         retriable, err, status = classify_failure(
-            ctx, writer, attempt, resp, resolution, body["model"], latency, stream=True
+            ctx, writer, attempt, resp, resolution, model_name, latency, stream=True
         )
         err_state[0], err_state[1] = err, status
         status_code = resp.status_code
@@ -940,7 +982,7 @@ async def try_stream(
         await resp.aclose()
         ctx.pool.on_failure(attempt.key_id)
         err_state[:] = ["Stream failed before first line", 502]
-        writer.record(provider=attempt.provider_id, model=body["model"], key_id=attempt.key_id,
+        writer.record(provider=attempt.provider_id, model=model_name, key_id=attempt.key_id,
                       status_code=502, latency_ms=int((time.perf_counter() - started) * 1000),
                       error=err_state[0], stream=True, tier=resolution.tier)
         return None
@@ -950,12 +992,32 @@ async def try_stream(
         async for line in lines:
             yield line
 
+    proto = (attempt.provider.protocol or "openai").lower()
+
     async def stream_body() -> AsyncIterator[bytes]:
         prompt = completion = total = 0
         status, error = 499, "Client disconnected"
         done = False
+        sse_state: dict = {}
         try:
             async for line in all_lines():
+                if proto in ("anthropic", "gemini"):
+                    if line.startswith("data:"):
+                        chunk = line[5:].strip()
+                        if chunk and chunk != "[DONE]":
+                            out_chunks, finished = translate_sse_event(
+                                proto, model_name, chunk, sse_state
+                            )
+                            for c in out_chunks:
+                                yield c
+                            prompt = sse_state.get("pt", prompt)
+                            completion = sse_state.get("ct", completion)
+                            total = sse_state.get("tt", prompt + completion)
+                            if finished:
+                                done = True
+                                break
+                    continue
+
                 if line.startswith("data:"):
                     chunk = line[5:].strip()
                     done |= chunk == "[DONE]"
@@ -971,10 +1033,13 @@ async def try_stream(
                 yield (line + "\n").encode()
                 if done and not line:
                     break
+            if proto == "gemini" and not done and sse_state.get("started"):
+                yield b"data: [DONE]\n\n"
+                done = True
             if done:
                 status, error = 200, None
                 ctx.pool.on_success(attempt.key_id)
-                _record_routing_chain(ctx, attempts, attempt, body["model"])
+                _record_routing_chain(ctx, attempts, attempt, model_name)
             else:
                 status, error = 502, "Upstream stream ended before [DONE]"
                 ctx.pool.on_failure(attempt.key_id)
@@ -984,12 +1049,12 @@ async def try_stream(
         finally:
             writer.record(
                 provider=attempt.provider_id,
-                model=body["model"],
+                model=model_name,
                 key_id=attempt.key_id,
                 prompt_tokens=prompt,
                 completion_tokens=completion,
                 total_tokens=total,
-                cost_usd=charge(body["model"], attempt.provider_id, prompt, completion),
+                cost_usd=charge(model_name, attempt.provider_id, prompt, completion),
                 status_code=status, error=error,
                 latency_ms=int((time.perf_counter() - started) * 1000),
                 stream=True,
@@ -1005,4 +1070,4 @@ async def try_stream(
             yield b"\n\ndata: " + orjson.dumps(detail) + b"\n\n"
 
     return StreamingResponse(stream_body(), media_type="text/event-stream",
-                             headers={"X-Synckey-Model": quote(body["model"], safe="/:@+")})
+                             headers={"X-Synckey-Model": quote(model_name, safe="/:@+")})

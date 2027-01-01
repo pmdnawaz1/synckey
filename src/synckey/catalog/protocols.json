@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "anthropic_version": "2023-06-01",
+  "sources": {
+    "models_dev": "https://models.dev/api.json",
+    "openrouter_catalog": "https://openrouter.ai/api/v1/models",
+    "pypi": "https://pypi.org/pypi/synckey/json"
+  },
+  "unsupported_npm": {
+    "@ai-sdk/amazon-bedrock": "AWS Bedrock (requires SigV4 SDK auth)",
+    "@ai-sdk/google-vertex": "Google Vertex AI (requires OAuth/ADC)",
+    "@ai-sdk/azure": "Azure OpenAI (use deployment-specific OpenAI base URL)"
+  },
+  "text_key_priority": [
+    "text",
+    "content",
+    "answer",
+    "response",
+    "reply",
+    "output",
+    "completion",
+    "message",
+    "result"
+  ],
+  "demoted_keys": [
+    "id",
+    "model",
+    "object",
+    "status",
+    "role",
+    "type",
+    "finish_reason",
+    "stop_reason",
+    "error",
+    "code",
+    "created"
+  ],
+  "token_keywords": [
+    "token",
+    "prompt",
+    "input",
+    "completion",
+    "output"
+  ]
+}

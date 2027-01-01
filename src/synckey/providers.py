@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Pattern
 
+from .catalog import load_providers_seed
+
 
 @dataclass
 class Provider:
@@ -20,7 +22,7 @@ class Provider:
     models_path: str = "/models"
     env: tuple[str, ...] = ()
     patterns: tuple[str, ...] = ()
-    auth: str = "bearer"  # "bearer" | "x-api-key" | "query:<param>"
+    auth: str = "bearer"  # "bearer" | "x-api-key" | "query:<param>" | "none"
     signup: str = ""
     notes: str = ""
     strip_assistant_reasoning: bool = False
@@ -28,6 +30,14 @@ class Provider:
     request_limit_note: str = ""
     transcription_path: str | None = None
     transcription_models: tuple[str, ...] = ()
+    protocol: str = "openai"  # "openai" | "anthropic" | "gemini" | "custom"
+    chat_path: str = ""       # empty -> protocol default
+    extra_headers: dict[str, str] = field(default_factory=dict)
+    custom_spec: dict | None = None
+    source: str = "seed"      # "seed" | "toml" | "models.dev" | "probe" | "import" | "manual"
+    last_verified_at: float | None = None
+    last_latency_ms: int | None = None
+    caps: dict = field(default_factory=dict)
     _rx: list[Pattern[str]] = field(default_factory=list, init=False, repr=False, compare=False)
     _transcription_rx: list[Pattern[str]] = field(default_factory=list, init=False, repr=False, compare=False)
 
@@ -41,14 +51,40 @@ class Provider:
     def matches_transcription(self, model: str) -> bool:
         return bool(self.transcription_path) and any(rx.fullmatch(model) for rx in self._transcription_rx)
 
+    def effective_chat_path(self) -> str:
+        if self.chat_path:
+            return self.chat_path if self.chat_path.startswith("/") else "/" + self.chat_path
+        if self.protocol == "anthropic":
+            return "/messages"
+        if self.protocol == "gemini":
+            return "/models/{model}:generateContent"
+        if self.protocol == "custom" and isinstance(self.custom_spec, dict):
+            cp = str(self.custom_spec.get("chat_path") or "/chat/completions")
+            return cp if cp.startswith("/") else "/" + cp
+        return "/chat/completions"
+
     def auth_headers(self, secret: str) -> dict[str, str]:
+        headers = dict(self.extra_headers)
+        if self.protocol == "custom" and isinstance(self.custom_spec, dict):
+            custom_hdr = str(self.custom_spec.get("auth_header") or "").strip()
+            if custom_hdr:
+                prefix = str(self.custom_spec.get("auth_prefix", ""))
+                if secret:
+                    headers[custom_hdr] = f"{prefix}{secret}"
+                return headers
+        if self.auth == "none" or not secret:
+            return headers
         if self.auth == "bearer":
-            return {"Authorization": f"Bearer {secret}"}
-        if self.auth == "x-api-key":
-            return {"x-api-key": secret}
-        return {}
+            headers["Authorization"] = f"Bearer {secret}"
+        elif self.auth == "x-api-key":
+            headers["x-api-key"] = secret
+        elif self.auth == "x-goog-api-key":
+            headers["x-goog-api-key"] = secret
+        return headers
 
     def auth_params(self, secret: str) -> dict[str, str]:
+        if self.auth == "none" or not secret:
+            return {}
         if self.auth.startswith("query:"):
             return {self.auth.split(":", 1)[1]: secret}
         return {}
@@ -71,149 +107,65 @@ class Provider:
                 message.pop("reasoning", None)
 
 
-# Patterns only claim models a provider unambiguously owns. Shared open-weight
-# names (llama, qwen, deepseek) are resolved at runtime via the live index.
-BUILTIN: dict[str, Provider] = {
-    p.id: p
-    for p in (
-        Provider(
-            id="gemini",
-            name="Google Gemini",
-            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
-            env=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-            patterns=(r"^gemini[-/]", r"^gemma[-/]?", r"^learnlm", r"^text-embedding-00"),
-            signup="https://aistudio.google.com/apikey",
+def provider_from_spec(spec: dict, previous: Provider | None = None, default_source: str = "seed") -> Provider:
+    opts = spec.get("options") if isinstance(spec.get("options"), dict) else {}
+    caps = dict(spec.get("caps") or {})
+    return Provider(
+        id=str(spec["id"]).strip().lower(),
+        name=spec.get("name", spec["id"]),
+        base_url=str(spec["base_url"]).rstrip("/"),
+        models_path=spec.get("models_path", "/models"),
+        env=tuple(spec.get("env", ())),
+        patterns=tuple(spec.get("patterns", opts.get("patterns", ()))),
+        auth=spec.get("auth", "bearer"),
+        signup=spec.get("signup", ""),
+        notes=str(spec.get("notes") or caps.get("notes") or ""),
+        strip_assistant_reasoning=spec.get(
+            "strip_assistant_reasoning",
+            opts.get(
+                "strip_assistant_reasoning",
+                previous.strip_assistant_reasoning if previous else False,
+            ),
         ),
-        Provider(
-            id="groq",
-            name="Groq",
-            base_url="https://api.groq.com/openai/v1",
-            env=("GROQ_API_KEY",),
-            patterns=(r"versatile$", r"instant$", r"^whisper-large", r"^groq/", r"^gpt-oss", r"^openai/gpt-oss"),
-            signup="https://console.groq.com/keys",
-            strip_assistant_reasoning=True,
-            max_request_tokens=8000,
-            request_limit_note="on_demand",
-            transcription_path="/audio/transcriptions",
-            transcription_models=(r"whisper-large-v3(?:-turbo)?",),
+        max_request_tokens=spec.get(
+            "max_request_tokens",
+            opts.get("max_request_tokens", previous.max_request_tokens if previous else None),
         ),
-        Provider(
-            id="cerebras",
-            name="Cerebras",
-            base_url="https://api.cerebras.ai/v1",
-            env=("CEREBRAS_API_KEY",),
-            patterns=(r"^llama3\.1-", r"^llama-3\.3-70b$", r"^cerebras/"),
-            signup="https://cloud.cerebras.ai",
+        request_limit_note=spec.get(
+            "request_limit_note",
+            opts.get("request_limit_note", previous.request_limit_note if previous else ""),
         ),
-        Provider(
-            id="nvidia",
-            name="NVIDIA NIM",
-            base_url="https://integrate.api.nvidia.com/v1",
-            env=("NVIDIA_API_KEY", "NVIDIA_NIM_API_KEY"),
-            patterns=(r"^nvidia/", r"nemotron"),
-            signup="https://build.nvidia.com",
-            notes="Models are org-namespaced, e.g. meta/llama-3.3-70b-instruct.",
+        transcription_path=spec.get(
+            "transcription_path",
+            opts.get("transcription_path", previous.transcription_path if previous else None),
         ),
-        Provider(
-            id="github",
-            name="GitHub Models",
-            base_url="https://models.github.ai/inference",
-            models_path="/catalog/models",
-            env=("GITHUB_TOKEN", "GITHUB_MODELS_TOKEN"),
-            patterns=(r"^github/",),
-            signup="https://github.com/settings/personal-access-tokens",
-            notes="Use a fine-grained PAT with the models:read permission.",
+        transcription_models=tuple(
+            spec.get(
+                "transcription_models",
+                opts.get("transcription_models", previous.transcription_models if previous else ()),
+            )
         ),
-        Provider(
-            id="cohere",
-            name="Cohere",
-            base_url="https://api.cohere.ai/compatibility/v1",
-            env=("COHERE_API_KEY", "CO_API_KEY"),
-            patterns=(r"^command", r"^embed-", r"^rerank", r"^cohere/"),
-            signup="https://dashboard.cohere.com/api-keys",
-        ),
-        Provider(
-            id="openrouter",
-            name="OpenRouter",
-            base_url="https://openrouter.ai/api/v1",
-            env=("OPENROUTER_API_KEY",),
-            patterns=(r"^openrouter/",),
-            signup="https://openrouter.ai/keys",
-            transcription_path="/audio/transcriptions",
-        ),
-        Provider(
-            id="together",
-            name="Together AI",
-            base_url="https://api.together.xyz/v1",
-            env=("TOGETHER_API_KEY",),
-            patterns=(r"^together/",),
-            signup="https://api.together.ai/settings/api-keys",
-        ),
-        Provider(
-            id="mistral",
-            name="Mistral AI",
-            base_url="https://api.mistral.ai/v1",
-            env=("MISTRAL_API_KEY",),
-            patterns=(r"^mistral", r"^codestral", r"^ministral", r"^pixtral", r"^magistral"),
-            signup="https://console.mistral.ai/api-keys",
-            transcription_path="/audio/transcriptions",
-            transcription_models=(r"voxtral-(?:mini|small)-(?:latest|\d{4}|transcribe-(?!realtime)[\w-]+)",),
-        ),
-        Provider(
-            id="deepseek",
-            name="DeepSeek",
-            base_url="https://api.deepseek.com/v1",
-            env=("DEEPSEEK_API_KEY",),
-            patterns=(r"^deepseek-chat$", r"^deepseek-reasoner$"),
-            signup="https://platform.deepseek.com/api_keys",
-        ),
-        Provider(
-            id="xai",
-            name="xAI Grok",
-            base_url="https://api.x.ai/v1",
-            env=("XAI_API_KEY",),
-            patterns=(r"^grok",),
-            signup="https://console.x.ai",
-        ),
-        Provider(
-            id="sambanova",
-            name="SambaNova",
-            base_url="https://api.sambanova.ai/v1",
-            env=("SAMBANOVA_API_KEY",),
-            patterns=(r"^sambanova/",),
-            signup="https://cloud.sambanova.ai/apis",
-        ),
-        Provider(
-            id="anthropic",
-            name="Anthropic",
-            base_url="https://api.anthropic.com/v1",
-            env=("ANTHROPIC_API_KEY",),
-            patterns=(r"^claude", r"^anthropic/"),
-            auth="x-api-key",
-            signup="https://console.anthropic.com/settings/keys",
-            notes="Uses Anthropic's OpenAI-compatible endpoint.",
-        ),
-        Provider(
-            id="openai",
-            name="OpenAI",
-            base_url="https://api.openai.com/v1",
-            env=("OPENAI_API_KEY",),
-            patterns=(r"^gpt-", r"^o[0-9]", r"^chatgpt", r"^dall-e", r"^text-embedding-3"),
-            signup="https://platform.openai.com/api-keys",
-            transcription_path="/audio/transcriptions",
-            transcription_models=(r"whisper-1", r"gpt(?:-4o(?:-mini)?)?-transcribe(?:-[\w-]+)?"),
-        ),
-        Provider(
-            id="ollama",
-            name="Ollama (local)",
-            base_url="http://localhost:11434/v1",
-            env=("OLLAMA_HOST",),
-            patterns=(r"^ollama/",),
-            signup="https://ollama.com",
-            notes="No key required for a default local install.",
-        ),
+        protocol=str(spec.get("protocol") or (previous.protocol if previous else "openai")).lower(),
+        chat_path=str(spec.get("chat_path") or (previous.chat_path if previous else "")),
+        extra_headers=dict(spec.get("extra_headers") or spec.get("headers") or {}),
+        custom_spec=spec.get("custom_spec"),
+        source=str(spec.get("source") or default_source),
+        last_verified_at=spec.get("last_verified_at"),
+        last_latency_ms=spec.get("last_latency_ms"),
+        caps=caps,
     )
-}
+
+
+def load_builtin_providers() -> dict[str, Provider]:
+    return {
+        str(spec["id"]).strip().lower(): provider_from_spec(spec, default_source="seed")
+        for spec in load_providers_seed()
+        if isinstance(spec, dict) and spec.get("id") and spec.get("base_url")
+    }
+
+
+# Loaded from catalog/providers.json (offline seed, zero hardcoded providers in Python).
+BUILTIN: dict[str, Provider] = load_builtin_providers()
 
 
 def split_provider_prefix(model: str, known_ids: set[str]) -> tuple[str | None, str]:
